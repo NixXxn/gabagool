@@ -4,10 +4,12 @@ services:
   gabagool:
     build: .
     restart: unless-stopped
-    ports:
-      - "${PORT:-3000}:${PORT:-3000}"
+    # Coolify's proxy reaches the container network. Do not bind host :3000;
+    # that port is already taken on the server.
+    expose:
+      - "3000"
     environment:
-      PORT: "${PORT:-3000}"
+      PORT: "3000"
       POLY_DATA_DIR: /data
       POLY_DRY_RUN: ${POLY_DRY_RUN:-true}
       POLY_PRIVATE_KEY: ${POLY_PRIVATE_KEY:-}
