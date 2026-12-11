@@ -14,6 +14,9 @@ py-clob-client>=0.1.0
 # Web3 for Polygon interactions
 web3>=6.11.0
 
+# HTTP client used by the CLOB and NEX paths
+requests>=2.31.0
+
 # Async HTTP client
 aiohttp>=3.9.0
 

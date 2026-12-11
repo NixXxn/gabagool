@@ -38,6 +38,7 @@ from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 
 from src.gamma_client import GammaClient, Market
+from src.nex import discover_markets, enabled
 
 
 @dataclass
@@ -173,10 +174,13 @@ class GabagoolStrategy:
         """
         try:
             # Use GammaClient to discover active 15-minute markets
-            gamma_client = GammaClient()
-            markets = await asyncio.to_thread(
-                gamma_client.get_all_active_markets, self.config.assets
-            )
+            if enabled():
+                markets = await asyncio.to_thread(discover_markets, self.config.assets)
+            else:
+                gamma_client = GammaClient()
+                markets = await asyncio.to_thread(
+                    gamma_client.get_all_active_markets, self.config.assets
+                )
             self.logger.debug("Discovered %d active markets", len(markets))
             return markets
 
@@ -258,39 +262,56 @@ class GabagoolStrategy:
         )
 
         try:
-            # Place YES order (wrap sync method)
-            yes_order = await asyncio.to_thread(
-                self.bot.place_order,
-                market.yes_token_id,
-                yes_price,
-                yes_shares,
-                "BUY"
-            )
-
-            if not yes_order:
-                self.logger.error("Failed to place YES order")
-                return False
-
-            self.logger.info("YES order placed: %s", yes_order.get("orderID", ""))
-
-            # Small delay between orders
-            await asyncio.sleep(0.5)
-
-            # Place NO order (wrap sync method)
-            no_order = await asyncio.to_thread(
-                self.bot.place_order,
-                market.no_token_id,
-                no_price,
-                no_shares,
-                "BUY"
-            )
-
-            if not no_order:
-                self.logger.error("Failed to place NO order - YES order still active!")
-                # TODO: Consider canceling YES order or handling partial fill
-                return False
-
-            self.logger.info("NO order placed: %s", no_order.get("orderID", ""))
+            if enabled():
+                # One post_orders call. The old 500ms gap is slower than NEX's hold.
+                results = await asyncio.to_thread(
+                    self.bot.place_orders,
+                    [
+                        {
+                            "token_id": market.yes_token_id,
+                            "price": yes_price,
+                            "size": yes_shares,
+                            "side": "BUY",
+                        },
+                        {
+                            "token_id": market.no_token_id,
+                            "price": no_price,
+                            "size": no_shares,
+                            "side": "BUY",
+                        },
+                    ],
+                )
+                yes_order, no_order = results
+                if not yes_order or not no_order:
+                    self.logger.error("NEX batch failed")
+                    return False
+                self.logger.info(
+                    "NEX batch accepted off-chain; shares unsellable until CONFIRMED"
+                )
+            else:
+                yes_order = await asyncio.to_thread(
+                    self.bot.place_order,
+                    market.yes_token_id,
+                    yes_price,
+                    yes_shares,
+                    "BUY"
+                )
+                if not yes_order:
+                    self.logger.error("Failed to place YES order")
+                    return False
+                self.logger.info("YES order placed: %s", yes_order.get("orderID", ""))
+                await asyncio.sleep(0.5)
+                no_order = await asyncio.to_thread(
+                    self.bot.place_order,
+                    market.no_token_id,
+                    no_price,
+                    no_shares,
+                    "BUY"
+                )
+                if not no_order:
+                    self.logger.error("Failed to place NO order - YES order still active!")
+                    return False
+                self.logger.info("NO order placed: %s", no_order.get("orderID", ""))
 
             # Update position tracker
             self.position_tracker.add_yes_position(

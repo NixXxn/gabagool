@@ -130,12 +130,13 @@ class OrderSigner:
         ]
     }
 
-    def __init__(self, private_key: str):
+    def __init__(self, private_key: str, chain_id: int = 137):
         """
         Initialize signer with a private key.
 
         Args:
             private_key: Private key (with or without 0x prefix)
+            chain_id: Chain id baked into the L1 auth domain (137 on Polygon)
 
         Raises:
             ValueError: If private key is invalid
@@ -149,6 +150,7 @@ class OrderSigner:
             raise ValueError(f"Invalid private key: {e}")
 
         self.address = self.wallet.address
+        self.auth_domain = {**self.DOMAIN, "chainId": chain_id}
 
     @classmethod
     def from_encrypted(
@@ -213,7 +215,7 @@ class OrderSigner:
         }
 
         signable = encode_typed_data(
-            domain_data=self.DOMAIN,
+            domain_data=self.auth_domain,
             message_types=auth_types,
             message_data=message_data
         )

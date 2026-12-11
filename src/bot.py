@@ -496,4 +496,8 @@ def create_bot_from_config(config: "Config") -> TradingBot:
         creds_path=str(Path(config.data_dir) / "api_creds.json"),
     )
 
-    return TradingBot(bot_config)
+    bot = TradingBot(bot_config)
+    from .nex import enabled, attach
+    if enabled():
+        attach(bot, config)
+    return bot

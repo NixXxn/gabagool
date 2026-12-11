@@ -105,6 +105,13 @@ class GammaClient(ThreadLocalSessionMixin):
             timeout: Request timeout in seconds
         """
         super().__init__()
+        self.extra_headers: Dict[str, str] = {}
+        if host is None:
+            from .nex import enabled, settings
+            if enabled():
+                cfg = settings()
+                host = cfg.gamma_url
+                self.extra_headers = cfg.gamma_headers()
         self.host = (host or self.DEFAULT_HOST).rstrip("/")
         self.timeout = timeout
         self.logger = logging.getLogger("gamma_client")
@@ -122,7 +129,7 @@ class GammaClient(ThreadLocalSessionMixin):
         url = f"{self.host}/markets/slug/{slug}"
 
         try:
-            response = self.session.get(url, timeout=self.timeout)
+            response = self.session.get(url, headers=self.extra_headers, timeout=self.timeout)
             if response.status_code == 200:
                 return response.json()
             self.logger.debug("Market %s not found (status %d)", slug, response.status_code)

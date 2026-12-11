@@ -53,6 +53,14 @@ class ThreadLocalSessionMixin:
         session = getattr(self._session_local, "session", None)
         if session is None:
             session = requests.Session()
+            pool = getattr(self, "pool_size", 0) or 0
+            if pool:
+                # NEX keep-alive. urllib3 must not retry POSTs on this pool.
+                adapter = requests.adapters.HTTPAdapter(
+                    pool_connections=pool, pool_maxsize=pool, max_retries=0
+                )
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
             self._session_local.session = session
         return session
 

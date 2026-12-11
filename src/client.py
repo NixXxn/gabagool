@@ -162,7 +162,8 @@ class ApiClient(ThreadLocalSessionMixin):
         endpoint: str,
         data: Optional[Any] = None,
         headers: Optional[Dict] = None,
-        params: Optional[Dict] = None
+        params: Optional[Dict] = None,
+        retry_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Make HTTP request with error handling and retries.
@@ -188,7 +189,8 @@ class ApiClient(ThreadLocalSessionMixin):
             request_headers.update(headers)
 
         last_error = None
-        for attempt in range(self.retry_count):
+        retries = self.retry_count if retry_count is None else retry_count
+        for attempt in range(retries):
             try:
                 session = self.session
 
@@ -230,12 +232,12 @@ class ApiClient(ThreadLocalSessionMixin):
                 last_error = e
                 self.logger.warning(f"Request error (attempt {attempt + 1}): {e}")
 
-            if attempt < self.retry_count - 1:
+            if attempt < retries - 1:
                 sleep_time = 2 ** attempt
                 self.logger.debug(f"Retrying in {sleep_time}s...")
                 time.sleep(sleep_time)
 
-        raise ApiError(f"Request failed after {self.retry_count} attempts: {last_error}")
+        raise ApiError(f"Request failed after {retries} attempts: {last_error}")
 
 
 class ClobClient(ApiClient):

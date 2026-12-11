@@ -38,9 +38,13 @@ Data Sources:
 
 import asyncio
 import argparse
+import json
 import logging
+import os
 import signal
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
@@ -71,6 +75,43 @@ LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 shutdown_event = asyncio.Event()
 
 
+def health_payload(dry_run: bool) -> dict:
+    from src.nex import snapshot
+    body = snapshot()
+    body["ok"] = True
+    body["dry_run"] = dry_run
+    return body
+
+
+def start_health(dry_run: bool) -> None:
+    """Coolify hits PORT/health. The trading loop stays the main thread."""
+    port = int(os.environ.get("PORT", "3000"))
+    state = {"dry_run": dry_run}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.split("?", 1)[0] != "/health":
+                self.send_error(404)
+                return
+            raw = json.dumps(health_payload(state["dry_run"])).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt, *args):
+            return
+
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    except OSError as exc:
+        logging.getLogger("main").error("health bind :%s failed: %s", port, exc)
+        sys.exit(1)
+    threading.Thread(target=server.serve_forever, name="health", daemon=True).start()
+    logging.getLogger("main").info("health listening on :%s/health", port)
+
+
 def setup_logging(level: str = "INFO", log_dir: str = "logs") -> None:
     """
     Configure logging for the bot.
@@ -82,8 +123,15 @@ def setup_logging(level: str = "INFO", log_dir: str = "logs") -> None:
     # Create handlers
     handlers = [logging.StreamHandler()]
 
+    data_dir = os.environ.get("POLY_DATA_DIR") or os.environ.get("DATA_DIR")
+    if data_dir:
+        log_dir = str(Path(data_dir) / "logs")
+
     # File handler
-    log_path = PROJECT_ROOT / log_dir / "gabagool.log"
+    log_path = Path(log_dir)
+    if not log_path.is_absolute():
+        log_path = PROJECT_ROOT / log_path
+    log_path = log_path / "gabagool.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     handlers.append(logging.FileHandler(log_path))
 
@@ -137,13 +185,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def setup_signal_handlers() -> None:
-    """Setup graceful shutdown handlers for SIGINT and SIGTERM."""
-    def handler(sig, frame):
-        logging.getLogger("main").info("Shutdown signal received (%s)", sig)
+    """Wake the trading loop on SIGINT/SIGTERM. Coolify stops the container with SIGTERM."""
+    loop = asyncio.get_running_loop()
+
+    def handle():
+        logging.getLogger("main").info("Shutdown signal received")
         shutdown_event.set()
 
-    signal.signal(signal.SIGINT, handler)
-    signal.signal(signal.SIGTERM, handler)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, handle)
 
 
 class GabagoolBot:
@@ -429,6 +479,10 @@ class GabagoolBot:
 
 async def main():
     """Main entry point for the Gabagool bot."""
+    global shutdown_event
+    # Python 3.9 binds Event to the loop that exists at creation. The
+    # module-level event is the wrong loop once asyncio.run() starts.
+    shutdown_event = asyncio.Event()
     args = parse_args()
 
     # Setup
@@ -444,6 +498,13 @@ async def main():
 
     if args.dry_run:
         logger.info(">>> DRY RUN MODE - No trades will be executed <<<")
+
+    try:
+        from src.nex import enabled as nex_enabled
+        nex_on = nex_enabled()
+    except ValueError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
 
     # Load configuration
     try:
@@ -461,6 +522,12 @@ async def main():
             logger.error("  - %s", error)
         sys.exit(1)
 
+    start_health(dry_run=args.dry_run or config.dry_run)
+    if nex_on:
+        logger.info("NEX switch is ON")
+    else:
+        logger.info("NEX switch is OFF (legacy CLOB)")
+
     # Create and initialize bot
     gabagool = GabagoolBot(config, dry_run=args.dry_run)
 
@@ -468,8 +535,8 @@ async def main():
         logger.error("Failed to initialize components")
         sys.exit(1)
 
-    # Connect to API (skip in dry_run for testing)
-    if not args.dry_run:
+    # POLY_DRY_RUN and --dry-run both skip auth. Coolify stays up until you arm it.
+    if not gabagool.dry_run:
         if not gabagool.connect():
             logger.error("Failed to connect to Polymarket")
             sys.exit(1)

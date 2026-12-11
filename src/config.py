@@ -81,6 +81,16 @@ def get_env_int(name: str, default: int = 0) -> int:
     return default
 
 
+def _apply_runtime_paths(config: "Config") -> None:
+    """Point sqlite and logs at POLY_DATA_DIR when Coolify mounts /data."""
+    data_dir = get_env("DATA_DIR") or os.environ.get("DATA_DIR", "")
+    if not data_dir:
+        return
+    config.data_dir = data_dir
+    config.db_path = str(Path(data_dir) / "gabagool.db")
+    config.log_dir = str(Path(data_dir) / "logs")
+
+
 def get_env_float(name: str, default: float = 0.0) -> float:
     """Get float environment variable."""
     val = get_env(name, "")
@@ -323,10 +333,7 @@ class Config:
         if max_position:
             config.gabagool.max_position_per_market = max_position
 
-        # Other settings
-        data_dir = get_env("DATA_DIR")
-        if data_dir:
-            config.data_dir = data_dir
+        _apply_runtime_paths(config)
 
         log_level = get_env("LOG_LEVEL")
         if log_level:
@@ -363,10 +370,7 @@ class Config:
         if rpc_url:
             config.rpc_url = rpc_url
 
-        # Other settings
-        data_dir = get_env("DATA_DIR")
-        if data_dir:
-            config.data_dir = data_dir
+        _apply_runtime_paths(config)
 
         log_level = get_env("LOG_LEVEL")
         if log_level:
