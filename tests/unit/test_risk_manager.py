@@ -91,6 +91,21 @@ class TestRiskManager(unittest.TestCase):
         self.assertFalse(is_valid)
         self.assertIn("max concurrent", reason.lower())
 
+    def test_zero_cap_is_unlimited(self):
+        self.risk_mgr.config.max_concurrent_arbitrages = 0
+        positions = {
+            f"market{i}": type('MockPos', (), {'resolved': False, 'total_exposure': 1})()
+            for i in range(10)
+        }
+        is_valid, reason = self.risk_mgr.validate_arbitrage(
+            market_id="market_new",
+            yes_price=0.45,
+            no_price=0.48,
+            trade_size=1.0,
+            current_positions=positions,
+        )
+        self.assertTrue(is_valid, reason)
+
     def test_total_exposure_limit(self):
         """Test rejection when exposure limit exceeded."""
         # Mock existing positions with high exposure

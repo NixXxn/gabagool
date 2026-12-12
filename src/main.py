@@ -44,6 +44,7 @@ import os
 import signal
 import sys
 import threading
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -57,7 +58,7 @@ from src.config import Config
 from src.bot import TradingBot, BotConfig, create_bot_from_config
 
 # Strategy components (already implemented)
-from src.position_tracker import PositionTracker, ArbitragePosition
+from src.position_tracker import PositionTracker, ArbitragePosition, format_resolve
 from src.risk_manager import RiskManager, RiskConfig
 from src.stats_tracker import StatsTracker
 from src.db import TradingDatabase
@@ -70,6 +71,25 @@ from strategies.gabagool_strategy import GabagoolStrategy
 VERSION = "1.0.0"
 DEFAULT_CONFIG = "config/default.yaml"
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+
+def _parse_dt(value):
+    """SQLite gives timestamps back as strings."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    text = str(value).replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _as_utc(when: datetime) -> datetime:
+    if when.tzinfo is None:
+        return when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
 
 # Global flag for shutdown
 shutdown_event = asyncio.Event()
@@ -141,6 +161,7 @@ def setup_logging(level: str = "INFO", log_dir: str = "logs") -> None:
         format=LOG_FORMAT,
         handlers=handlers
     )
+    logging.getLogger("main").info("logging to %s", log_path)
 
     # Reduce noise from third-party libraries
     logging.getLogger("urllib3").setLevel(logging.WARNING)
@@ -236,6 +257,7 @@ class GabagoolBot:
         # State
         self.consecutive_failures = 0
         self.starting_balance = 0.0
+        self._settle_wait = set()
 
     def initialize_components(self) -> bool:
         """
@@ -318,7 +340,7 @@ class GabagoolBot:
             restored = 0
 
             for row in rows:
-                # Recreate ArbitragePosition from database row
+                opened = _parse_dt(row["opened_at"]) or datetime.now()
                 pos = ArbitragePosition(
                     market_id=row["market_id"],
                     yes_token_id=row["yes_token_id"] or "",
@@ -329,6 +351,9 @@ class GabagoolBot:
                     no_shares=row["no_shares"] or 0,
                     no_avg_cost=row["no_avg_cost"] or 0,
                     no_total_cost=row["no_total_cost"] or 0,
+                    opened_at=opened,
+                    resolves_at=_parse_dt(row["resolves_at"]) if "resolves_at" in row.keys() else None,
+                    slug=(row["slug"] or "") if "slug" in row.keys() else "",
                     holding_time_limit=row["holding_time_limit"] or 1800,
                 )
                 self.position_tracker.active_positions[pos.market_id] = pos
@@ -339,6 +364,66 @@ class GabagoolBot:
 
         except Exception as e:
             self.logger.warning("Could not restore positions: %s", e)
+
+    def _settle_due_positions(self) -> int:
+        """Close books whose window has ended and whose outcome has paid out."""
+        from src.gamma_client import GammaClient
+
+        now = datetime.now(timezone.utc)
+        gamma = None
+        closed = 0
+        for pos in self.position_tracker.open_positions():
+            if pos.resolves_at is None:
+                gamma = gamma or GammaClient()
+                self._attach_resolve_time(gamma, pos)
+            if pos.resolves_at is None or _as_utc(pos.resolves_at) > now:
+                continue
+            gamma = gamma or GammaClient()
+            market = gamma.get_market_by_id(pos.market_id)
+            if market is None and pos.slug:
+                market = gamma.get_market_by_slug(pos.slug)
+            prices = gamma.settled_yes_no(market)
+            label = pos.slug or pos.market_id[:16]
+            if prices is None:
+                if pos.market_id not in self._settle_wait:
+                    self.logger.info(
+                        "Waiting for outcome: %s | window ended %s",
+                        label, format_resolve(pos.resolves_at),
+                    )
+                    self._settle_wait.add(pos.market_id)
+                continue
+            yes_px, no_px = prices
+            profit = pos.profit_at(yes_px, no_px)
+            winner = "YES" if yes_px >= no_px else "NO"
+            self.position_tracker.mark_resolved(pos.market_id, profit)
+            self.db.save_position(pos)
+            self.db.save_settlement(pos.market_id, winner, pos.total_pairs, profit)
+            self.stats_tracker.update_trade_result(
+                pos.market_id,
+                "success" if profit >= 0 else "failed",
+                profit,
+            )
+            self.logger.info(
+                "Closed %s | %s won | profit $%.2f",
+                label, winner, profit,
+            )
+            self._settle_wait.discard(pos.market_id)
+            closed += 1
+        return closed
+
+    def _attach_resolve_time(self, gamma, pos) -> None:
+        market = gamma.get_market_by_id(pos.market_id)
+        if market is None and pos.slug:
+            market = gamma.get_market_by_slug(pos.slug)
+        if not market:
+            return
+        parsed = gamma.parse_market(market)
+        if parsed.end_date is not None:
+            pos.resolves_at = parsed.end_date
+        if parsed.slug and not pos.slug:
+            pos.slug = parsed.slug
+        if pos.resolves_at is not None or pos.slug:
+            self.db.save_position(pos)
 
     def connect(self) -> bool:
         """
@@ -400,7 +485,11 @@ class GabagoolBot:
                     self.consecutive_failures = 0
                     self.logger.info("Executed %d arbitrage(s) in loop %d", executed, loop_count)
 
-                # Cleanup expired positions
+                closed = self._settle_due_positions()
+                if closed:
+                    self.logger.info("Settled %d position(s)", closed)
+
+                # Drop incomplete books that have no resolve time and are past the hold limit
                 cleaned = self.position_tracker.cleanup_expired()
                 if cleaned > 0:
                     self.logger.info("Cleaned up %d expired positions", cleaned)
@@ -457,6 +546,20 @@ class GabagoolBot:
             "  Profit: $%.2f",
             stats_summary["total_profit"]
         )
+        open_positions = self.position_tracker.open_positions()
+        if not open_positions:
+            self.logger.info("  open: none")
+        for pos in open_positions:
+            label = pos.slug or pos.market_id[:16]
+            self.logger.info(
+                "  open %s | YES %.2f @ $%.4f, NO %.2f @ $%.4f | resolves %s",
+                label,
+                pos.yes_shares,
+                pos.yes_avg_cost,
+                pos.no_shares,
+                pos.no_avg_cost,
+                format_resolve(pos.resolves_at),
+            )
         self.logger.info("-" * 40)
 
     def shutdown(self) -> None:

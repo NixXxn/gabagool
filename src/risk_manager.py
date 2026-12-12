@@ -107,13 +107,15 @@ class RiskManager:
         Returns:
             Tuple of (is_valid, reason_string)
         """
-        # Check 1: Position count limit
-        active_count = sum(
-            1 for pos in current_positions.values()
-            if not getattr(pos, 'resolved', False)
-        )
-        if active_count >= self.config.max_concurrent_arbitrages:
-            return False, f"Max concurrent positions ({self.config.max_concurrent_arbitrages}) reached"
+        # Check 1: Position count limit. 0 means no cap.
+        limit = self.config.max_concurrent_arbitrages
+        if limit > 0:
+            active_count = sum(
+                1 for pos in current_positions.values()
+                if not getattr(pos, 'resolved', False)
+            )
+            if active_count >= limit:
+                return False, f"Max concurrent positions ({limit}) reached"
 
         # Check 2: Total exposure limit
         current_exposure = sum(

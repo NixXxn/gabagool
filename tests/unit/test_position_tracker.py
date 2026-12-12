@@ -173,6 +173,22 @@ class TestPositionTracker(unittest.TestCase):
         self.assertTrue(pos.resolved)
         self.assertEqual(pos.profit, 0.10)
 
+    def test_unlimited_when_cap_is_zero(self):
+        tracker = PositionTracker(max_concurrent=0)
+        for i in range(5):
+            self.assertTrue(tracker.add_yes_position(f"market{i}", 1, 0.4))
+
+    def test_profit_at_settlement(self):
+        pos = ArbitragePosition(
+            market_id="m",
+            yes_shares=200,
+            yes_total_cost=50,
+            no_shares=1000 / 6,
+            no_total_cost=50,
+        )
+        self.assertAlmostEqual(pos.profit_at(1.0, 0.0), 100.0, places=2)
+        self.assertAlmostEqual(pos.profit_at(0.0, 1.0), 1000 / 6 - 100, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -136,6 +136,35 @@ class GammaClient(ThreadLocalSessionMixin):
             self.logger.error("Error fetching market %s: %s", slug, e)
             return None
 
+    def get_market_by_id(self, market_id: str) -> Optional[Dict[str, Any]]:
+        """Market payload by numeric id. Used to settle an open book."""
+        url = f"{self.host}/markets/{market_id}"
+        try:
+            response = self.session.get(url, headers=self.extra_headers, timeout=self.timeout)
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+            if isinstance(payload, list):
+                return payload[0] if payload else None
+            return payload if isinstance(payload, dict) else None
+        except Exception as e:
+            self.logger.error("Error fetching market %s: %s", market_id, e)
+            return None
+
+    def settled_yes_no(self, market: Optional[Dict[str, Any]]) -> Optional[tuple]:
+        """YES/NO prices once one side has paid out. None while still live."""
+        if not market:
+            return None
+        prices = self.parse_prices(market)
+        yes = prices.get("up", prices.get("yes"))
+        no = prices.get("down", prices.get("no"))
+        if yes is None or no is None:
+            return None
+        yes_px, no_px = float(yes), float(no)
+        if (yes_px >= 0.99 and no_px <= 0.01) or (no_px >= 0.99 and yes_px <= 0.01):
+            return yes_px, no_px
+        return None
+
     def get_window_market(self, coin: str, timeframe: str) -> Optional[Dict[str, Any]]:
         """Active up/down book for this coin and window (5m, 15m, or 1h)."""
         coin = coin.upper()

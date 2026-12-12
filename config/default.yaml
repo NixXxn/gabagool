@@ -44,8 +44,8 @@ gabagool:
 
   # Position limits (adjust based on capital)
   max_position_per_market: 100.0    # Max USD per market
-  max_total_exposure: 500.0         # Max total USD exposure
-  max_concurrent_arbitrages: 3      # Max simultaneous positions
+  max_total_exposure: 1000.0        # Paper budget
+  max_concurrent_arbitrages: 0      # 0 = no position-count cap
   max_unpaired_exposure: 50.0       # Max USD in incomplete pairs
 
   # Time limits

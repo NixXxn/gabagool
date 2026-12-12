@@ -139,8 +139,8 @@ class GabagoolConfig:
 
     # Position limits
     max_position_per_market: float = 100.0
-    max_total_exposure: float = 500.0
-    max_concurrent_arbitrages: int = 3
+    max_total_exposure: float = 1000.0
+    max_concurrent_arbitrages: int = 0  # 0 = unlimited
     max_unpaired_exposure: float = 50.0
 
     # Time limits

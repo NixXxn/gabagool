@@ -40,6 +40,7 @@ from dataclasses import dataclass, field
 
 from src.gamma_client import GammaClient, Market
 from src.nex import discover_markets, enabled
+from src.position_tracker import format_resolve
 
 
 @dataclass
@@ -344,7 +345,9 @@ class GabagoolStrategy:
                 shares=yes_shares,
                 cost=self.config.trade_size,
                 yes_token_id=market.yes_token_id,
-                no_token_id=market.no_token_id
+                no_token_id=market.no_token_id,
+                resolves_at=market.end_date,
+                slug=market.slug,
             )
 
             self.position_tracker.add_no_position(
@@ -379,8 +382,11 @@ class GabagoolStrategy:
                 self.db.save_position(position)
 
             self.logger.info(
-                "Arbitrage executed: %s | Combined: $%.4f | Margin: %.2f%%",
-                market_id[:16], yes_price + no_price, profit_margin * 100
+                "Arbitrage executed: %s | Combined: $%.4f | Margin: %.2f%% | resolves %s",
+                market.slug or market_id[:16],
+                yes_price + no_price,
+                profit_margin * 100,
+                format_resolve(market.end_date),
             )
 
             return True

@@ -41,7 +41,7 @@ Notes:
 import threading
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 
@@ -77,6 +77,8 @@ class ArbitragePosition:
     no_total_cost: float = 0.0
 
     opened_at: datetime = field(default_factory=datetime.now)
+    resolves_at: Optional[datetime] = None
+    slug: str = ""
     resolved: bool = False
     profit: float = 0.0
 
@@ -111,6 +113,11 @@ class ArbitragePosition:
     def total_exposure(self) -> float:
         """Total USD exposure (YES cost + NO cost)."""
         return self.yes_total_cost + self.no_total_cost
+
+    def profit_at(self, yes_settle: float, no_settle: float) -> float:
+        """Payout minus cost once each side has a settlement price."""
+        payout = self.yes_shares * yes_settle + self.no_shares * no_settle
+        return payout - self.total_exposure
 
     @property
     def is_expired(self) -> bool:
@@ -156,7 +163,9 @@ class PositionTracker:
         shares: float,
         cost: float,
         yes_token_id: str = "",
-        no_token_id: str = ""
+        no_token_id: str = "",
+        resolves_at: Optional[datetime] = None,
+        slug: str = "",
     ) -> bool:
         """
         Add or update YES position (thread-safe).
@@ -181,10 +190,16 @@ class PositionTracker:
                     market_id=market_id,
                     yes_token_id=yes_token_id,
                     no_token_id=no_token_id,
-                    opened_at=datetime.now()
+                    opened_at=datetime.now(),
+                    resolves_at=resolves_at,
+                    slug=slug,
                 )
 
             pos = self.active_positions[market_id]
+            if resolves_at is not None and pos.resolves_at is None:
+                pos.resolves_at = resolves_at
+            if slug and not pos.slug:
+                pos.slug = slug
 
             # Update weighted average cost
             total_shares = pos.yes_shares + shares
@@ -206,7 +221,9 @@ class PositionTracker:
         shares: float,
         cost: float,
         yes_token_id: str = "",
-        no_token_id: str = ""
+        no_token_id: str = "",
+        resolves_at: Optional[datetime] = None,
+        slug: str = "",
     ) -> bool:
         """
         Add or update NO position (thread-safe).
@@ -231,10 +248,16 @@ class PositionTracker:
                     market_id=market_id,
                     yes_token_id=yes_token_id,
                     no_token_id=no_token_id,
-                    opened_at=datetime.now()
+                    opened_at=datetime.now(),
+                    resolves_at=resolves_at,
+                    slug=slug,
                 )
 
             pos = self.active_positions[market_id]
+            if resolves_at is not None and pos.resolves_at is None:
+                pos.resolves_at = resolves_at
+            if slug and not pos.slug:
+                pos.slug = slug
 
             # Update weighted average cost
             total_shares = pos.no_shares + shares
@@ -254,6 +277,21 @@ class PositionTracker:
         """Get position for a specific market."""
         with self.lock:
             return self.active_positions.get(market_id)
+
+    def open_positions(self) -> List[ArbitragePosition]:
+        """Unresolved positions, soonest resolution first."""
+        with self.lock:
+            open_now = [p for p in self.active_positions.values() if not p.resolved]
+
+        def sort_key(pos: ArbitragePosition) -> float:
+            if pos.resolves_at is None:
+                return float("inf")
+            when = pos.resolves_at
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return when.timestamp()
+
+        return sorted(open_now, key=sort_key)
 
     def get_incomplete_pairs(self) -> List[ArbitragePosition]:
         """Get positions where we have one side but not the other."""
@@ -280,8 +318,10 @@ class PositionTracker:
             ]
 
     def can_add_position(self) -> bool:
-        """Check if we can add more concurrent positions."""
+        """Check if we can add more concurrent positions. 0 means no cap."""
         # Note: Called within lock, don't acquire again
+        if self.max_concurrent <= 0:
+            return True
         active_count = sum(
             1 for pos in self.active_positions.values()
             if not pos.resolved
@@ -312,6 +352,8 @@ class PositionTracker:
         cleaned = 0
 
         for pos in expired:
+            if pos.resolves_at is not None:
+                continue
             if not pos.is_complete_pair:
                 self.logger.warning(
                     "Cleaning up expired incomplete position: %s",
@@ -350,3 +392,20 @@ class PositionTracker:
                     for p in complete
                 ),
             }
+
+
+def format_resolve(when: Optional[datetime]) -> str:
+    """UTC resolve time plus how long until it, for the status log."""
+    if when is None:
+        return "unknown"
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    else:
+        when = when.astimezone(timezone.utc)
+    secs = (when - datetime.now(timezone.utc)).total_seconds()
+    stamp = when.strftime("%Y-%m-%d %H:%M UTC")
+    if secs <= 0:
+        return f"{stamp} (due)"
+    if secs < 3600:
+        return f"{stamp} (in {int(secs // 60)}m)"
+    return f"{stamp} (in {secs / 3600:.1f}h)"

@@ -85,6 +85,8 @@ class TradingDatabase:
                 no_avg_cost REAL DEFAULT 0,
                 no_total_cost REAL DEFAULT 0,
                 opened_at TIMESTAMP,
+                resolves_at TIMESTAMP,
+                slug TEXT,
                 resolved INTEGER DEFAULT 0,
                 profit REAL DEFAULT 0,
                 holding_time_limit INTEGER DEFAULT 1800,
@@ -138,8 +140,15 @@ class TradingDatabase:
             ON trades(market_id)
         """)
 
+        self._ensure_column("positions", "resolves_at", "TIMESTAMP")
+        self._ensure_column("positions", "slug", "TEXT")
         self.conn.commit()
         self.logger.debug("Database tables created/verified")
+
+    def _ensure_column(self, table: str, name: str, decl: str) -> None:
+        cols = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+        if name not in cols:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def save_position(self, position: Any) -> bool:
         """
@@ -157,9 +166,9 @@ class TradingDatabase:
                     market_id, yes_token_id, no_token_id,
                     yes_shares, yes_avg_cost, yes_total_cost,
                     no_shares, no_avg_cost, no_total_cost,
-                    opened_at, resolved, profit, holding_time_limit,
+                    opened_at, resolves_at, slug, resolved, profit, holding_time_limit,
                     updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 position.market_id,
                 position.yes_token_id,
@@ -171,6 +180,8 @@ class TradingDatabase:
                 position.no_avg_cost,
                 position.no_total_cost,
                 position.opened_at,
+                getattr(position, "resolves_at", None),
+                getattr(position, "slug", "") or "",
                 1 if position.resolved else 0,
                 getattr(position, 'profit', 0),
                 position.holding_time_limit,
