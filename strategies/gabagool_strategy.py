@@ -34,6 +34,7 @@ Notes:
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 
@@ -53,8 +54,12 @@ class StrategyConfig:
     # Trade sizing
     trade_size: float = 5.0          # USD per side
 
-    # Target assets
-    assets: List[str] = field(default_factory=lambda: ["BTC", "ETH", "SOL"])
+    # Target assets and windows
+    assets: List[str] = field(default_factory=lambda: [
+        "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"
+    ])
+    timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
+    min_time_to_resolution: int = 120
 
 
 class GabagoolStrategy:
@@ -103,14 +108,18 @@ class GabagoolStrategy:
             max_combined_cost=config.get("max_combined_cost", 0.97),
             min_profit_margin=config.get("min_profit_margin", 0.02),
             trade_size=config.get("trade_size", 5.0),
-            assets=config.get("assets", ["BTC", "ETH", "SOL"])
+            assets=config.get("assets", ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]),
+            timeframes=config.get("timeframes", ["5m", "15m", "1h"]),
+            min_time_to_resolution=config.get("min_time_to_resolution", 120),
         )
 
         self.logger.info(
-            "GabagoolStrategy initialized | Thresholds: YES=%.2f NO=%.2f | Size: $%.2f",
+            "GabagoolStrategy initialized | %s | windows %s | YES=%.2f NO=%.2f | Size: $%.2f",
+            ",".join(self.config.assets),
+            ",".join(self.config.timeframes),
             self.config.yes_threshold,
             self.config.no_threshold,
-            self.config.trade_size
+            self.config.trade_size,
         )
 
     async def scan_opportunities(self) -> int:
@@ -144,6 +153,8 @@ class GabagoolStrategy:
                 # Skip if prices unavailable
                 if yes_price <= 0 or no_price <= 0:
                     continue
+                if not self._has_time(market):
+                    continue
 
                 # Check for arbitrage opportunity
                 if self._is_opportunity(yes_price, no_price):
@@ -175,11 +186,15 @@ class GabagoolStrategy:
         try:
             # Use GammaClient to discover active 15-minute markets
             if enabled():
-                markets = await asyncio.to_thread(discover_markets, self.config.assets)
+                markets = await asyncio.to_thread(
+                    discover_markets, self.config.assets, self.config.timeframes
+                )
             else:
                 gamma_client = GammaClient()
                 markets = await asyncio.to_thread(
-                    gamma_client.get_all_active_markets, self.config.assets
+                    gamma_client.get_all_active_markets,
+                    self.config.assets,
+                    self.config.timeframes,
                 )
             self.logger.debug("Discovered %d active markets", len(markets))
             return markets
@@ -216,6 +231,16 @@ class GabagoolStrategy:
             return False
 
         return True
+
+    def _has_time(self, market: Market) -> bool:
+        """Skip a book that expires inside min_time_to_resolution."""
+        if market.end_date is None:
+            return True
+        end = market.end_date
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        left = (end - datetime.now(timezone.utc)).total_seconds()
+        return left >= self.config.min_time_to_resolution
 
     async def execute_arbitrage(
         self,

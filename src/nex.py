@@ -114,21 +114,26 @@ class Settings:
         }
 
 
+def _env(name: str, default: str) -> str:
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
 def settings() -> Settings:
-    hold = int(os.environ.get("NEX_TAKER_HOLD_MS", "100"))
+    hold = int(_env("NEX_TAKER_HOLD_MS", "100"))
     return Settings(
-        clob_url=os.environ.get("NEX_CLOB_URL", NEX_CLOB).rstrip("/"),
-        ws_url=os.environ.get("NEX_WS_URL", NEX_WS).rstrip("/"),
-        gamma_url=os.environ.get("NEX_GAMMA_URL", NEX_GAMMA).rstrip("/"),
-        chain_id=int(os.environ.get("NEX_CHAIN_ID", str(NEX_CHAIN))),
-        exchange=os.environ.get("NEX_EXCHANGE", NEX_EXCHANGE),
+        clob_url=_env("NEX_CLOB_URL", NEX_CLOB).rstrip("/"),
+        ws_url=_env("NEX_WS_URL", NEX_WS).rstrip("/"),
+        gamma_url=_env("NEX_GAMMA_URL", NEX_GAMMA).rstrip("/"),
+        chain_id=int(_env("NEX_CHAIN_ID", str(NEX_CHAIN))),
+        exchange=_env("NEX_EXCHANGE", NEX_EXCHANGE),
         hold_ms=hold,
         spender_approved=_flag("NEX_CTF_SPENDER_APPROVED"),
         gamma_id=os.environ.get("GAMMA_CLIENT_ID", ""),
         gamma_secret=os.environ.get("GAMMA_CLIENT_SECRET", ""),
         price_venue=os.environ.get("NEX_PRICE_VENUE", "").strip().lower(),
-        ack_grace_s=float(os.environ.get("NEX_WS_GRACE_MS", "5")) / 1000.0,
-        ack_timeout_s=float(os.environ.get("NEX_ACK_TIMEOUT_MS", "1000")) / 1000.0,
+        ack_grace_s=float(_env("NEX_WS_GRACE_MS", "5")) / 1000.0,
+        ack_timeout_s=float(_env("NEX_ACK_TIMEOUT_MS", "1000")) / 1000.0,
     )
 
 
@@ -641,63 +646,16 @@ class Engine:
         self.feed.start()
 
 
-def discover_markets(assets: Sequence[str]) -> list:
-    """Sandbox Gamma only. Never falls back to production token ids."""
+def discover_markets(assets: Sequence[str], timeframes: Sequence[str] = None) -> list:
+    """Same 5m/15m/1h slugs, on the NEX host when the switch is on."""
     if not enabled():
-        return []
-    cfg = settings()
-    if not cfg.gamma_id or not cfg.gamma_secret:
-        logger.warning(
-            "NEX discovery needs GAMMA_CLIENT_ID and GAMMA_CLIENT_SECRET; "
-            "not using production Gamma"
-        )
         return []
     from .gamma_client import GammaClient
 
     client = GammaClient()
-    response = client.session.get(
-        f"{client.host}/markets",
-        params={"closed": "false", "limit": 50},
-        headers=client.extra_headers,
-        timeout=client.timeout,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    raw_markets = payload.get("markets") if isinstance(payload, dict) else payload
-    if isinstance(payload, dict) and raw_markets is None:
-        raw_markets = payload.get("data") or []
-    wanted = {asset.lower() for asset in assets}
-    found = []
-    for item in raw_markets or []:
-        if not isinstance(item, dict):
-            continue
-        blob = " ".join(
-            str(item.get(key) or "") for key in ("question", "slug", "description")
-        ).lower()
-        if wanted and not any(asset in blob for asset in wanted):
-            continue
-        item = _normalize_outcomes(item)
-        market = client.parse_market(item)
-        if market.yes_token_id and market.no_token_id:
-            found.append(market)
+    found = client.get_all_active_markets(list(assets), list(timeframes) if timeframes else None)
     logger.info("NEX gamma returned %d markets", len(found))
     return found
-
-
-def _normalize_outcomes(item: Dict[str, Any]) -> Dict[str, Any]:
-    outcomes = item.get("outcomes")
-    if not isinstance(outcomes, dict):
-        return item
-    def position(side: str) -> str:
-        node = outcomes.get(side) or {}
-        return str(node.get("positionId") or node.get("position_id") or "")
-    yes, no = position("yes"), position("no")
-    if not yes or not no:
-        return item
-    copied = dict(item)
-    copied["clobTokenIds"] = json.dumps([yes, no])
-    copied["outcomes"] = ["Yes", "No"]
-    return copied
 
 
 def attach(bot: Any, config: Any) -> Engine:

@@ -153,8 +153,11 @@ class GabagoolConfig:
     max_daily_drawdown_pct: float = 0.15
     min_wallet_balance: float = 10.0
 
-    # Target markets
-    target_assets: List[str] = field(default_factory=lambda: ["BTC", "ETH", "SOL"])
+    # Target markets. Live books: 5m, 15m, and 1h for each coin.
+    target_assets: List[str] = field(default_factory=lambda: [
+        "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"
+    ])
+    market_timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
     market_duration_minutes: int = 15
 
 
@@ -263,6 +266,7 @@ class Config:
                 max_daily_drawdown_pct=g.get("max_daily_drawdown_pct", config.gabagool.max_daily_drawdown_pct),
                 min_wallet_balance=g.get("min_wallet_balance", config.gabagool.min_wallet_balance),
                 target_assets=g.get("target_assets", config.gabagool.target_assets),
+                market_timeframes=g.get("market_timeframes", config.gabagool.market_timeframes),
                 market_duration_minutes=g.get("market_duration_minutes", config.gabagool.market_duration_minutes),
             )
 

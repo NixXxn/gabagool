@@ -30,7 +30,8 @@ class TestStrategyConfig(unittest.TestCase):
         self.assertEqual(config.max_combined_cost, 0.97)
         self.assertEqual(config.min_profit_margin, 0.02)
         self.assertEqual(config.trade_size, 5.0)
-        self.assertEqual(config.assets, ["BTC", "ETH", "SOL"])
+        self.assertEqual(config.assets, ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"])
+        self.assertEqual(config.timeframes, ["5m", "15m", "1h"])
 
     def test_custom_config(self):
         """Test custom configuration."""

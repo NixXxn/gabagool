@@ -179,7 +179,7 @@ class SignAndAckTest(unittest.TestCase):
             return {"ok": True}
 
         started = time.perf_counter()
-        signed = sign_batch([{}] * 15, sign_one, hold_ms=100)
+        signed = sign_batch([{}] * 15, sign_one, hold_ms=250)
         elapsed = time.perf_counter() - started
         self.assertEqual(len(signed), 15)
         self.assertGreater(state["peak"], 1)

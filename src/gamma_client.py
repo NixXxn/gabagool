@@ -87,14 +87,12 @@ class GammaClient(ThreadLocalSessionMixin):
 
     DEFAULT_HOST = "https://gamma-api.polymarket.com"
 
-    # Supported coins/assets and their slug prefixes
-    COIN_SLUGS = {
-        "BTC": "btc-updown-15m",
-        "ETH": "eth-updown-15m",
-        "SOL": "sol-updown-15m",
-        "XRP": "xrp-updown-15m",
-        "MSTR": "mstr-updown-15m",  # MicroStrategy stock (tracks BTC)
-    }
+    # Live Polymarket crypto up/down books, checked 2026-12-12.
+    CRYPTO = ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE")
+    WINDOWS = {"5m": 300, "15m": 900, "1h": 3600}
+    # 15m prefixes kept for the older single-window helpers.
+    COIN_SLUGS = {coin: f"{coin.lower()}-updown-15m" for coin in CRYPTO}
+    COIN_SLUGS["MSTR"] = "mstr-updown-15m"
 
     def __init__(self, host: str = None, timeout: int = 10):
         """
@@ -138,53 +136,36 @@ class GammaClient(ThreadLocalSessionMixin):
             self.logger.error("Error fetching market %s: %s", slug, e)
             return None
 
-    def get_current_15m_market(self, coin: str) -> Optional[Dict[str, Any]]:
-        """
-        Get the current active 15-minute market for a coin.
-
-        Args:
-            coin: Coin symbol (BTC, ETH, SOL, XRP)
-
-        Returns:
-            Market data for the current 15-minute window, or None
-        """
+    def get_window_market(self, coin: str, timeframe: str) -> Optional[Dict[str, Any]]:
+        """Active up/down book for this coin and window (5m, 15m, or 1h)."""
         coin = coin.upper()
-        if coin not in self.COIN_SLUGS:
-            self.logger.error("Unsupported coin: %s. Use: %s", coin, list(self.COIN_SLUGS.keys()))
+        seconds = self.WINDOWS.get(timeframe)
+        if coin not in self.CRYPTO or seconds is None:
+            self.logger.error("Unsupported market %s %s", coin, timeframe)
             return None
-
-        prefix = self.COIN_SLUGS[coin]
-
-        # Calculate current 15-minute window timestamp
         now = datetime.now(timezone.utc)
-        minute = (now.minute // 15) * 15
-        current_window = now.replace(minute=minute, second=0, microsecond=0)
-        current_ts = int(current_window.timestamp())
+        start = window_start(now, seconds)
+        for ts in (start, start + seconds, start - seconds):
+            slug = window_slug(coin, timeframe, ts)
+            market = self.get_market_by_slug(slug)
+            if market and market.get("acceptingOrders"):
+                return market
+        self.logger.debug("No active %s market for %s", timeframe, coin)
+        return None
 
-        # Try current window
-        slug = f"{prefix}-{current_ts}"
-        market = self.get_market_by_slug(slug)
-        if market and market.get("acceptingOrders"):
-            self.logger.debug("Found active market: %s", slug)
-            return market
+    def get_current_15m_market(self, coin: str) -> Optional[Dict[str, Any]]:
+        """Current 15-minute book. MSTR stays on the old prefix only."""
+        if coin.upper() == "MSTR":
+            return self._legacy_mstr_15m()
+        return self.get_window_market(coin, "15m")
 
-        # Try next window (in case current just ended)
-        next_ts = current_ts + 900  # 15 minutes
-        slug = f"{prefix}-{next_ts}"
-        market = self.get_market_by_slug(slug)
-        if market and market.get("acceptingOrders"):
-            self.logger.debug("Found active market (next window): %s", slug)
-            return market
-
-        # Try previous window (might still be active)
-        prev_ts = current_ts - 900
-        slug = f"{prefix}-{prev_ts}"
-        market = self.get_market_by_slug(slug)
-        if market and market.get("acceptingOrders"):
-            self.logger.debug("Found active market (prev window): %s", slug)
-            return market
-
-        self.logger.warning("No active 15m market found for %s", coin)
+    def _legacy_mstr_15m(self) -> Optional[Dict[str, Any]]:
+        now = datetime.now(timezone.utc)
+        start = window_start(now, 900)
+        for ts in (start, start + 900, start - 900):
+            market = self.get_market_by_slug(f"mstr-updown-15m-{ts}")
+            if market and market.get("acceptingOrders"):
+                return market
         return None
 
     def parse_token_ids(self, market: Dict[str, Any]) -> Dict[str, str]:
@@ -322,26 +303,34 @@ class GammaClient(ThreadLocalSessionMixin):
             category=data.get("category", "")
         )
 
-    def get_all_active_markets(self, coins: List[str] = None) -> List[Market]:
-        """
-        Get all active 15-minute markets for specified coins.
-
-        Args:
-            coins: List of coin symbols (defaults to all supported)
-
-        Returns:
-            List of Market objects for active markets
-        """
+    def get_all_active_markets(
+        self,
+        coins: List[str] = None,
+        timeframes: List[str] = None,
+    ) -> List[Market]:
+        """Active 5m, 15m, and 1h crypto books."""
         if coins is None:
-            coins = list(self.COIN_SLUGS.keys())
+            coins = list(self.CRYPTO)
+        if timeframes is None:
+            timeframes = list(self.WINDOWS)
 
         markets = []
         for coin in coins:
-            market_data = self.get_current_15m_market(coin.upper())
-            if market_data:
-                markets.append(self.parse_market(market_data))
-
+            for timeframe in timeframes:
+                market_data = self.get_window_market(coin, timeframe)
+                if market_data:
+                    markets.append(self.parse_market(market_data))
         return markets
+
+
+def window_start(now: datetime, seconds: int) -> int:
+    """UTC window open. 5m/15m/1h books all use this unix floor."""
+    ts = int(now.timestamp())
+    return ts - (ts % seconds)
+
+
+def window_slug(coin: str, timeframe: str, start: int) -> str:
+    return f"{coin.lower()}-updown-{timeframe}-{start}"
 
 
 def find_15min_markets(coins: List[str] = None) -> List[Market]:
@@ -357,4 +346,4 @@ def find_15min_markets(coins: List[str] = None) -> List[Market]:
         List of Market objects for 15-minute markets
     """
     client = GammaClient()
-    return client.get_all_active_markets(coins)
+    return client.get_all_active_markets(coins, ["15m"])

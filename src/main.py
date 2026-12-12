@@ -291,6 +291,8 @@ class GabagoolBot:
                 "min_profit_margin": self.config.gabagool.min_profit_margin,
                 "trade_size": self.config.gabagool.max_position_per_market / 2,
                 "assets": self.config.gabagool.target_assets,
+                "timeframes": self.config.gabagool.market_timeframes,
+                "min_time_to_resolution": self.config.gabagool.min_time_to_resolution,
             }
             self.strategy = GabagoolStrategy(
                 bot=self.bot,

@@ -64,11 +64,19 @@ gabagool:
   max_daily_drawdown_pct: 0.15
   min_wallet_balance: 10.0
 
-  # Target markets
+  # Target markets: every live crypto up/down book
   target_assets:
     - BTC
     - ETH
     - SOL
+    - XRP
+    - DOGE
+    - BNB
+    - HYPE
+  market_timeframes:
+    - 5m
+    - 15m
+    - 1h
   market_duration_minutes: 15
 
 # =============================================================================
