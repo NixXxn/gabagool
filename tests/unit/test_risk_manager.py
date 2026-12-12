@@ -106,6 +106,20 @@ class TestRiskManager(unittest.TestCase):
         )
         self.assertTrue(is_valid, reason)
 
+    def test_zero_per_market_cap(self):
+        self.risk_mgr.config.max_position_per_market = 0
+        positions = {
+            "market1": type('MockPos', (), {'resolved': False, 'total_exposure': 100})()
+        }
+        is_valid, reason = self.risk_mgr.validate_arbitrage(
+            market_id="market1",
+            yes_price=0.45,
+            no_price=0.48,
+            trade_size=50.0,
+            current_positions=positions,
+        )
+        self.assertTrue(is_valid, reason)
+
     def test_total_exposure_limit(self):
         """Test rejection when exposure limit exceeded."""
         # Mock existing positions with high exposure

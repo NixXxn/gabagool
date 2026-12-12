@@ -311,7 +311,10 @@ class GabagoolBot:
                 "no_threshold": self.config.gabagool.no_buy_threshold,
                 "max_combined_cost": self.config.gabagool.max_combined_cost,
                 "min_profit_margin": self.config.gabagool.min_profit_margin,
-                "trade_size": self.config.gabagool.max_position_per_market / 2,
+                "trade_size": (
+                    50.0 if self.config.gabagool.max_position_per_market <= 0
+                    else self.config.gabagool.max_position_per_market / 2
+                ),
                 "assets": self.config.gabagool.target_assets,
                 "timeframes": self.config.gabagool.market_timeframes,
                 "min_time_to_resolution": self.config.gabagool.min_time_to_resolution,

@@ -49,7 +49,7 @@ class RiskConfig:
     Risk management configuration parameters.
 
     Attributes:
-        max_position_per_market: Maximum USD per single market
+        max_position_per_market: Maximum USD per single market. 0 means no cap.
         max_total_exposure: Maximum total USD across all positions
         max_concurrent_arbitrages: Maximum simultaneous arbitrage positions
         min_profit_margin: Minimum profit margin to enter (e.g., 0.02 = 2%)
@@ -149,14 +149,15 @@ class RiskManager:
         if no_price <= 0 or no_price >= 1.0:
             return False, f"Invalid NO price: ${no_price:.4f} (must be 0 < price < 1)"
 
-        # Check 6: Per-market position limit
-        if market_id in current_positions:
+        # Check 6: Per-market position limit. 0 means no cap.
+        per_market = self.config.max_position_per_market
+        if per_market > 0 and market_id in current_positions:
             existing = current_positions[market_id]
             existing_exposure = getattr(existing, 'total_exposure', 0)
-            if existing_exposure + new_exposure > self.config.max_position_per_market:
+            if existing_exposure + new_exposure > per_market:
                 return False, (
                     f"Would exceed per-market limit: "
-                    f"${existing_exposure + new_exposure:.2f} > ${self.config.max_position_per_market:.2f}"
+                    f"${existing_exposure + new_exposure:.2f} > ${per_market:.2f}"
                 )
 
         # All checks passed
@@ -257,7 +258,7 @@ class RiskManager:
         # Don't exceed available balance
         max_per_side = min(max_per_side, wallet_balance / 2)
 
-        # Don't exceed per-market limit
-        max_per_side = min(max_per_side, self.config.max_position_per_market / 2)
+        if self.config.max_position_per_market > 0:
+            max_per_side = min(max_per_side, self.config.max_position_per_market / 2)
 
         return max(0, max_per_side)
