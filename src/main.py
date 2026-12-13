@@ -62,6 +62,7 @@ from src.position_tracker import PositionTracker, ArbitragePosition, format_reso
 from src.risk_manager import RiskManager, RiskConfig
 from src.stats_tracker import StatsTracker
 from src.db import TradingDatabase
+from src.payout import PayoutService
 
 # Strategy
 from strategies.gabagool_strategy import GabagoolStrategy
@@ -253,6 +254,7 @@ class GabagoolBot:
         self.stats_tracker: Optional[StatsTracker] = None
         self.db: Optional[TradingDatabase] = None
         self.strategy: Optional[GabagoolStrategy] = None
+        self.payout: Optional[PayoutService] = None
 
         # State
         self.consecutive_failures = 0
@@ -328,6 +330,9 @@ class GabagoolBot:
                 db=self.db
             )
             self.logger.info("  [OK] GabagoolStrategy")
+
+            self.payout = PayoutService(self.bot, self.db, dry_run=self.dry_run)
+            self.logger.info("  [OK] Auto payout")
 
             self.logger.info("All components initialized successfully")
             return True
@@ -480,13 +485,17 @@ class GabagoolBot:
                     await asyncio.sleep(60)
                     continue
 
-                # Scan for opportunities
-                # Note: strategy.scan_opportunities() is async but calls sync bot methods
-                executed = await self.strategy.scan_opportunities()
+                # A due or in-flight payout must not size new pairs off the
+                # pre-payout balance. Resting orders stay up; only new entries wait.
+                if not (self.payout and self.payout.blocks_entries()):
+                    # strategy.scan_opportunities() is async but calls sync bot methods
+                    executed = await self.strategy.scan_opportunities()
 
-                if executed > 0:
-                    self.consecutive_failures = 0
-                    self.logger.info("Executed %d arbitrage(s) in loop %d", executed, loop_count)
+                    if executed > 0:
+                        self.consecutive_failures = 0
+                        self.logger.info(
+                            "Executed %d arbitrage(s) in loop %d", executed, loop_count
+                        )
 
                 closed = self._settle_due_positions()
                 if closed:
@@ -496,6 +505,9 @@ class GabagoolBot:
                 cleaned = self.position_tracker.cleanup_expired()
                 if cleaned > 0:
                     self.logger.info("Cleaned up %d expired positions", cleaned)
+
+                if self.payout:
+                    self.payout.tick()
 
                 # Periodic status (every 100 loops)
                 if loop_count % 100 == 0:

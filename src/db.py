@@ -140,6 +140,25 @@ class TradingDatabase:
             ON trades(market_id)
         """)
 
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS payouts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tier INTEGER NOT NULL,
+                amount_units INTEGER NOT NULL,
+                balance_units INTEGER NOT NULL,
+                address TEXT NOT NULL,
+                tx_id TEXT,
+                tx_hash TEXT,
+                status TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        self.conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_payouts_status
+            ON payouts(status)
+        """)
+
         self._ensure_column("positions", "resolves_at", "TIMESTAMP")
         self._ensure_column("positions", "slug", "TEXT")
         self.conn.commit()
@@ -365,6 +384,67 @@ class TradingDatabase:
             "total_trades": trade_stats["total_trades"] or 0,
             "total_volume": trade_stats["total_volume"] or 0
         }
+
+    def payout_high_water(self) -> int:
+        """Highest ladder rung already sent or waiting on the relayer."""
+        row = self.conn.execute(
+            """
+            SELECT COALESCE(MAX(tier), 0) AS tier
+            FROM payouts
+            WHERE status IN ('pending', 'confirmed')
+            """
+        ).fetchone()
+        return int(row["tier"] or 0)
+
+    def payout_pending(self) -> Optional[sqlite3.Row]:
+        """In-flight payout, if one is waiting on the relayer."""
+        return self.conn.execute(
+            """
+            SELECT * FROM payouts
+            WHERE status = 'pending'
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+
+    def payout_insert(
+        self,
+        tier: int,
+        amount_units: int,
+        balance_units: int,
+        address: str,
+        tx_id: str,
+    ) -> int:
+        """Record a payout that the relayer has accepted."""
+        cur = self.conn.execute(
+            """
+            INSERT INTO payouts (
+                tier, amount_units, balance_units, address, tx_id, status
+            ) VALUES (?, ?, ?, ?, ?, 'pending')
+            """,
+            (tier, amount_units, balance_units, address, tx_id),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def payout_finish(
+        self,
+        row_id: int,
+        status: str,
+        tx_hash: Optional[str] = None,
+    ) -> None:
+        """Mark a payout confirmed or failed."""
+        self.conn.execute(
+            """
+            UPDATE payouts
+            SET status = ?,
+                tx_hash = COALESCE(?, tx_hash),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (status, tx_hash, row_id),
+        )
+        self.conn.commit()
 
     def close(self) -> None:
         """Close database connection."""

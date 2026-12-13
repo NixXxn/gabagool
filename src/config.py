@@ -132,15 +132,15 @@ class GabagoolConfig:
     These are the core parameters for the arbitrage strategy.
     """
     # Entry thresholds
-    yes_buy_threshold: float = 0.48
-    no_buy_threshold: float = 0.48
-    max_combined_cost: float = 0.97
-    min_profit_margin: float = 0.02
+    yes_buy_threshold: float = 0.46
+    no_buy_threshold: float = 0.46
+    max_combined_cost: float = 0.96
+    min_profit_margin: float = 0.03
 
     # Position limits
     max_position_per_market: float = 0.0  # 0 = no per-market cap
     max_total_exposure: float = 300.0
-    max_concurrent_arbitrages: int = 0  # 0 = unlimited
+    max_concurrent_arbitrages: int = 3  # 0 = unlimited
     max_unpaired_exposure: float = 50.0
 
     # Time limits

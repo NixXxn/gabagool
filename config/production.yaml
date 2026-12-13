@@ -25,8 +25,8 @@
 
 gabagool:
   # Slightly more conservative thresholds for production
-  yes_buy_threshold: 0.47
-  no_buy_threshold: 0.47
+  yes_buy_threshold: 0.46
+  no_buy_threshold: 0.46
   max_combined_cost: 0.96
   min_profit_margin: 0.03
 
@@ -35,7 +35,7 @@ gabagool:
   # -------------------------------------------------------------------------
   max_position_per_market: 50.0
   max_total_exposure: 100.0
-  max_concurrent_arbitrages: 2
+  max_concurrent_arbitrages: 3
   max_unpaired_exposure: 10.0
 
   # -------------------------------------------------------------------------

@@ -35,17 +35,17 @@ clob:
 
 gabagool:
   # Entry thresholds - buy when price below these values
-  yes_buy_threshold: 0.48     # Buy YES if price below (range: 0.40-0.52)
-  no_buy_threshold: 0.48      # Buy NO if price below (range: 0.40-0.52)
+  yes_buy_threshold: 0.46     # Buy YES if price below (range: 0.40-0.52)
+  no_buy_threshold: 0.46      # Buy NO if price below (range: 0.40-0.52)
 
   # Profit requirements
-  max_combined_cost: 0.97     # Max total cost for YES + NO (range: 0.95-0.98)
-  min_profit_margin: 0.02     # Minimum profit margin to enter (range: 0.02-0.05)
+  max_combined_cost: 0.96     # Max total cost for YES + NO (range: 0.95-0.98)
+  min_profit_margin: 0.03     # Minimum profit margin to enter (range: 0.02-0.05)
 
   # Position limits (adjust based on capital)
   max_position_per_market: 0        # 0 = no per-market cap
   max_total_exposure: 300.0         # Paper budget
-  max_concurrent_arbitrages: 0      # 0 = no position-count cap
+  max_concurrent_arbitrages: 3      # 0 = no position-count cap
   max_unpaired_exposure: 50.0       # Max USD in incomplete pairs
 
   # Time limits

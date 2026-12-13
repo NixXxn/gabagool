@@ -16,7 +16,8 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from strategies.gabagool_strategy import GabagoolStrategy, StrategyConfig, side_budget
+from src.config import Config
+from strategies.gabagool_strategy import GabagoolStrategy, StrategyConfig, winner_ran, side_budget
 
 
 class TestStrategyConfig(unittest.TestCase):
@@ -25,13 +26,15 @@ class TestStrategyConfig(unittest.TestCase):
     def test_default_config(self):
         """Test default configuration values."""
         config = StrategyConfig()
-        self.assertEqual(config.yes_threshold, 0.48)
-        self.assertEqual(config.no_threshold, 0.48)
-        self.assertEqual(config.max_combined_cost, 0.97)
-        self.assertEqual(config.min_profit_margin, 0.02)
+        self.assertEqual(config.yes_threshold, 0.46)
+        self.assertEqual(config.no_threshold, 0.46)
+        self.assertEqual(config.max_combined_cost, 0.96)
+        self.assertEqual(config.min_profit_margin, 0.03)
         self.assertEqual(config.trade_size, 5.0)
         self.assertEqual(side_budget(100), 15.0)
         self.assertEqual(side_budget(0), 0.0)
+        self.assertTrue(winner_ran(0.32, 0.48))
+        self.assertFalse(winner_ran(0.32, 0.47))
         self.assertEqual(config.assets, ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"])
         self.assertEqual(config.timeframes, ["5m", "15m", "1h"])
 
@@ -46,6 +49,57 @@ class TestStrategyConfig(unittest.TestCase):
         self.assertEqual(config.yes_threshold, 0.45)
         self.assertEqual(config.trade_size, 10.0)
         self.assertEqual(config.assets, ["BTC"])
+
+
+class TestLoadedProfiles(unittest.TestCase):
+    """YAML the default loader and the production profile actually read."""
+
+    def test_thresholds(self):
+        root = Path(__file__).parent.parent.parent
+        for name in ("config/default.yaml", "config/production.yaml"):
+            gabagool = Config.load(str(root / name)).gabagool
+            self.assertEqual(gabagool.yes_buy_threshold, 0.46, name)
+            self.assertEqual(gabagool.no_buy_threshold, 0.46, name)
+            self.assertEqual(gabagool.max_combined_cost, 0.96, name)
+            self.assertEqual(gabagool.min_profit_margin, 0.03, name)
+            self.assertEqual(gabagool.max_concurrent_arbitrages, 3, name)
+
+
+class TestBuysNear(unittest.TestCase):
+    """Pair-trade window matching for lone-winner cancel logic."""
+
+    opened = 1_000_000.0
+
+    def test_keeps_buys_in_window(self):
+        trades = [
+            {
+                "asset_id": "tok-a",
+                "side": "BUY",
+                "status": "CONFIRMED",
+                "match_time": self.opened + 10,
+                "size": 5,
+                "price": 0.32,
+            },
+            {
+                "asset_id": "tok-a",
+                "side": "BUY",
+                "status": "MATCHED",
+                "match_time": self.opened - 3,
+                "size": 1,
+                "price": 0.31,
+            },
+        ]
+        fills = GabagoolStrategy._buys_near(trades, "tok-a", self.opened)
+        self.assertEqual(len(fills), 2)
+
+    def test_ignores_wrong_token_side_time(self):
+        trades = [
+            {"asset_id": "other", "side": "BUY", "status": "CONFIRMED", "match_time": self.opened, "size": 1, "price": 0.3},
+            {"asset_id": "tok-a", "side": "SELL", "status": "CONFIRMED", "match_time": self.opened, "size": 1, "price": 0.3},
+            {"asset_id": "tok-a", "side": "BUY", "status": "FAILED", "match_time": self.opened, "size": 1, "price": 0.3},
+            {"asset_id": "tok-a", "side": "BUY", "status": "CONFIRMED", "match_time": self.opened + 200, "size": 1, "price": 0.3},
+        ]
+        self.assertEqual(GabagoolStrategy._buys_near(trades, "tok-a", self.opened), [])
 
 
 class TestGabagoolStrategy(unittest.TestCase):

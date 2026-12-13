@@ -46,6 +46,8 @@ from src.signer import lot_amounts
 # One pair (YES + NO) spends at most this fraction of spendable collateral.
 PAIR_BALANCE_FRACTION = 0.30
 MIN_ORDER_SHARES = 5.0
+# A lone filled leg this far above its buy price cancels the resting opposite order.
+WINNER_GAIN = 0.50
 
 
 def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> float:
@@ -55,14 +57,41 @@ def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> fl
     return available * fraction / 2.0
 
 
+def winner_ran(entry: float, current: float, gain: float = WINNER_GAIN) -> bool:
+    """True when the filled side is up at least `gain` from its buy price."""
+    if entry <= 0 or current <= 0:
+        return False
+    return current >= entry * (1.0 + gain)
+
+
+def _timestamp(value: Any) -> float:
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        try:
+            number = float(text)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return 0.0
+            return parsed.timestamp()
+    if number > 1_000_000_000_000:
+        number /= 1000.0
+    return number
+
+
 @dataclass
 class StrategyConfig:
     """Configuration for gabagool strategy."""
     # Entry thresholds
-    yes_threshold: float = 0.48      # Buy YES if below this
-    no_threshold: float = 0.48       # Buy NO if below this
-    max_combined_cost: float = 0.97  # Max total cost for pair
-    min_profit_margin: float = 0.02  # Min profit to enter
+    yes_threshold: float = 0.46      # Buy YES if below this
+    no_threshold: float = 0.46       # Buy NO if below this
+    max_combined_cost: float = 0.96  # Max total cost for pair
+    min_profit_margin: float = 0.03  # Min profit to enter
 
     # Trade sizing
     trade_size: float = 5.0          # USD per side
@@ -116,10 +145,10 @@ class GabagoolStrategy:
 
         # Parse config
         self.config = StrategyConfig(
-            yes_threshold=config.get("yes_threshold", 0.48),
-            no_threshold=config.get("no_threshold", 0.48),
-            max_combined_cost=config.get("max_combined_cost", 0.97),
-            min_profit_margin=config.get("min_profit_margin", 0.02),
+            yes_threshold=config.get("yes_threshold", 0.46),
+            no_threshold=config.get("no_threshold", 0.46),
+            max_combined_cost=config.get("max_combined_cost", 0.96),
+            min_profit_margin=config.get("min_profit_margin", 0.03),
             trade_size=config.get("trade_size", 5.0),
             assets=config.get("assets", ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]),
             timeframes=config.get("timeframes", ["5m", "15m", "1h"]),
@@ -152,6 +181,7 @@ class GabagoolStrategy:
             return 0
 
         self.logger.debug("Scanning %d markets for arbitrage", len(markets))
+        await self._cancel_loser_if_winner_ran(markets)
 
         for market in markets:
             try:
@@ -215,6 +245,77 @@ class GabagoolStrategy:
         except Exception as e:
             self.logger.warning("Market discovery failed: %s", e)
             return []
+
+    async def _cancel_loser_if_winner_ran(self, markets: List[Market]) -> None:
+        """Cancel the resting leg when only the other side filled and ran up 50%."""
+        complement = {}
+        for market in markets:
+            yes_token = getattr(market, "yes_token_id", "") or ""
+            no_token = getattr(market, "no_token_id", "") or ""
+            if yes_token and no_token:
+                complement[yes_token] = no_token
+                complement[no_token] = yes_token
+        for pos in self.position_tracker.active_positions.values():
+            if pos.yes_token_id and pos.no_token_id:
+                complement[pos.yes_token_id] = pos.no_token_id
+                complement[pos.no_token_id] = pos.yes_token_id
+        if not complement:
+            return
+
+        orders = await asyncio.to_thread(self.bot.get_open_orders)
+        trades = await asyncio.to_thread(self.bot.get_trades, None, 200)
+        for order in orders:
+            if str(order.get("side") or "").upper() != "BUY":
+                continue
+            if float(order.get("size_matched") or 0) > 0:
+                continue
+            asset = str(order.get("asset_id") or "")
+            other = complement.get(asset)
+            opened = _timestamp(order.get("created_at"))
+            if not other or opened <= 0:
+                continue
+            fills = self._buys_near(trades, other, opened)
+            if not fills or self._buys_near(trades, asset, opened):
+                continue
+            shares = sum(float(trade.get("size") or 0) for trade in fills)
+            spent = sum(
+                float(trade.get("size") or 0) * float(trade.get("price") or 0)
+                for trade in fills
+            )
+            if shares <= 0:
+                continue
+            entry = spent / shares
+            current = await asyncio.to_thread(self.bot.get_price, other, "BUY")
+            if not winner_ran(entry, current):
+                continue
+            order_id = str(order.get("id") or order.get("orderID") or "")
+            if not order_id:
+                continue
+            self.logger.info(
+                "Lone winner up %.0f%% ($%.4f -> $%.4f), cancelling opposite %s",
+                (current / entry - 1.0) * 100,
+                entry,
+                current,
+                order_id[:10],
+            )
+            await asyncio.to_thread(self.bot.cancel_order, order_id)
+
+    @staticmethod
+    def _buys_near(trades: List[Dict[str, Any]], token_id: str, opened: float) -> List[Dict[str, Any]]:
+        """BUY fills of one token in the few seconds around when the other leg was posted."""
+        found = []
+        for trade in trades:
+            if str(trade.get("asset_id") or "") != token_id:
+                continue
+            if str(trade.get("side") or "").upper() != "BUY":
+                continue
+            status = str(trade.get("status") or "").upper()
+            if status and status not in ("CONFIRMED", "MATCHED"):
+                continue
+            when = _timestamp(trade.get("match_time") or trade.get("created_at"))
+            if opened - 5 <= when <= opened + 120:
+                found.append(trade)
+        return found
 
     def _is_opportunity(self, yes_price: float, no_price: float) -> bool:
         """
