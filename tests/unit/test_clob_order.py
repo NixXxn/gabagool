@@ -1,0 +1,160 @@
+"""Deposit-wallet V3 orders: the signature and the L2 request that the CLOB accepted."""
+
+import base64
+import hashlib
+import hmac
+import json
+import unittest
+
+from eth_account import Account
+from eth_utils import to_checksum_address
+
+from src.client import ApiCredentials, ClobClient
+from src.signer import EXCHANGE_V3, ORDER_TYPE_STRING, POLY_1271, OrderSigner, SignerError
+
+# ExchangeV3 domainSeparator() on Polygon.
+_V3_SEPARATOR = "466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095b"
+_KEY = "0x" + "11" * 32
+_WALLET = to_checksum_address("0x" + "ab" * 20)
+
+
+class DepositWalletOrderTest(unittest.TestCase):
+    def setUp(self):
+        self.signer = OrderSigner(_KEY, chain_id=137)
+        self.eoa = Account.from_key(_KEY).address
+
+    def test_domain_separator_is_exchange_v3(self):
+        self.assertEqual(self.signer._exchange_separator().hex(), _V3_SEPARATOR)
+        self.assertEqual(
+            to_checksum_address(EXCHANGE_V3),
+            "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa",
+        )
+
+    def test_buy_order_is_a_deposit_wallet_signature(self):
+        signed = self.signer.sign_order_dict(
+            token_id="12345",
+            price=0.4,
+            size=5,
+            side="BUY",
+            maker=_WALLET,
+        )
+        order = signed["order"]
+        self.assertEqual(order["signatureType"], POLY_1271)
+        self.assertEqual(order["maker"], _WALLET)
+        self.assertEqual(order["signer"], _WALLET)
+        self.assertEqual(order["makerAmount"], "2000000")
+        self.assertEqual(order["takerAmount"], "5000000")
+        self.assertEqual(order["expiration"], "0")
+        self.assertLess(order["salt"], 2**53)
+
+        raw = bytes.fromhex(order["signature"][2:])
+        type_len = len(ORDER_TYPE_STRING)
+        self.assertEqual(len(raw), 65 + 32 + 32 + type_len + 2)
+        self.assertEqual(raw[65:97].hex(), _V3_SEPARATOR)
+        self.assertEqual(raw[-type_len - 2:-2], ORDER_TYPE_STRING.encode())
+        self.assertEqual(int.from_bytes(raw[-2:], "big"), type_len)
+
+        digest = self._digest(order, raw)
+        recovered = Account._recover_hash(digest, signature=raw[:65])
+        self.assertEqual(recovered, self.eoa)
+
+    def test_sell_order_pays_shares(self):
+        signed = self.signer.sign_order_dict(
+            token_id="12345", price=0.4, size=5, side="SELL", maker=_WALLET,
+        )
+        order = signed["order"]
+        self.assertEqual(order["makerAmount"], "5000000")
+        self.assertEqual(order["takerAmount"], "2000000")
+        self.assertEqual(order["side"], "SELL")
+
+    def test_other_signature_types_are_refused(self):
+        with self.assertRaises(SignerError):
+            self.signer.sign_order_dict(
+                token_id="12345", price=0.4, size=5, side="BUY",
+                maker=_WALLET, signature_type=2,
+            )
+
+    def test_post_signs_the_bytes_it_sends_and_names_the_eoa(self):
+        secret = base64.urlsafe_b64encode(b"supersecret!!").decode()
+        client = ClobClient(address=self.eoa, funder=_WALLET, signature_type=POLY_1271)
+        client.set_api_creds(ApiCredentials("api-key-id", secret, "pass"))
+        captured = {}
+
+        def fake_request(method, endpoint, data=None, headers=None, params=None,
+                         retry_count=None, raw_body=None):
+            captured.update(method=method, endpoint=endpoint, headers=headers, raw_body=raw_body)
+            return {"orderID": "0x1", "success": True, "status": "live"}
+
+        client._request = fake_request
+        signed = self.signer.sign_order_dict(
+            token_id="12345", price=0.4, size=5, side="BUY", maker=_WALLET,
+        )
+        client.post_order(signed)
+
+        body = captured["raw_body"].decode()
+        stamp = captured["headers"]["POLY_TIMESTAMP"]
+        mac = hmac.new(base64.urlsafe_b64decode(secret), f"{stamp}POST/order{body}".encode(), hashlib.sha256)
+        self.assertEqual(
+            captured["headers"]["POLY_SIGNATURE"],
+            base64.urlsafe_b64encode(mac.digest()).decode(),
+        )
+        self.assertEqual(captured["headers"]["POLY_ADDRESS"], self.eoa)
+        payload = json.loads(body)
+        self.assertEqual(payload["owner"], "api-key-id")
+        self.assertEqual(payload["order"]["maker"], _WALLET)
+        self.assertFalse(payload["postOnly"])
+        self.assertNotIn(" ", body)
+
+    def _digest(self, order, raw):
+        """Rebuild the TypedDataSign digest from the wire order and its wrapper."""
+        from eth_abi import encode as abi_encode
+        from eth_utils import keccak
+        from src.signer import (
+            ZERO32,
+            _DEPOSIT_NAME_HASH,
+            _DEPOSIT_VERSION_HASH,
+            _ORDER_TYPE_HASH,
+            _SOLADY_TYPE_HASH,
+        )
+
+        def b32(hex_str):
+            return bytes.fromhex(hex_str.replace("0x", "").zfill(64))
+
+        contents_hash = keccak(abi_encode(
+            [
+                "bytes32", "uint256", "address", "address", "uint256",
+                "uint256", "uint256", "uint8", "uint8", "uint256", "bytes32", "bytes32",
+            ],
+            [
+                _ORDER_TYPE_HASH,
+                int(order["salt"]),
+                order["maker"],
+                order["signer"],
+                int(order["tokenId"]),
+                int(order["makerAmount"]),
+                int(order["takerAmount"]),
+                0 if order["side"] == "BUY" else 1,
+                POLY_1271,
+                int(order["timestamp"]),
+                b32(order["metadata"]),
+                b32(order["builder"]),
+            ],
+        ))
+        self.assertEqual(raw[97:129], contents_hash)
+        struct_hash = keccak(abi_encode(
+            ["bytes32", "bytes32", "bytes32", "bytes32", "uint256", "address", "bytes32"],
+            [
+                _SOLADY_TYPE_HASH,
+                contents_hash,
+                _DEPOSIT_NAME_HASH,
+                _DEPOSIT_VERSION_HASH,
+                137,
+                order["signer"],
+                b32(ZERO32),
+            ],
+        ))
+        return keccak(b"\x19\x01" + raw[65:97] + struct_hash)
+
+
+if __name__ == "__main__":
+    unittest.main()

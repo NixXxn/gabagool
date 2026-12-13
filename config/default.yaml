@@ -27,7 +27,7 @@ rpc_url: "https://polygon-rpc.com"
 clob:
   host: "https://clob.polymarket.com"
   chain_id: 137               # Polygon mainnet
-  signature_type: 2           # Gnosis Safe signature
+  signature_type: 3           # deposit wallet (POLY_1271)
 
 # =============================================================================
 # GABAGOOL STRATEGY CONFIGURATION

@@ -67,6 +67,7 @@ class BotConfig:
     clob_api_url: str = "https://clob.polymarket.com"
     gamma_api_url: str = "https://gamma-api.polymarket.com"
     chain_id: int = 137
+    signature_type: int = 3
     dry_run: bool = False
     creds_path: str = "data/api_creds.json"
 
@@ -109,11 +110,13 @@ class TradingBot:
         self.logger = logging.getLogger("TradingBot")
 
         # Initialize components
-        self.signer = OrderSigner(config.private_key)
+        self.signer = OrderSigner(config.private_key, chain_id=config.chain_id)
         self.clob = ClobClient(
             host=config.clob_api_url,
             chain_id=config.chain_id,
+            signature_type=config.signature_type,
             funder=config.safe_address,
+            address=self.signer.address,
         )
         self.gamma = GammaClient(host=config.gamma_api_url)
 
@@ -221,6 +224,7 @@ class TradingBot:
                 size=size,
                 side=side,
                 maker=self.config.safe_address,
+                signature_type=self.clob.signature_type,
             )
 
             # Submit to CLOB
@@ -492,6 +496,7 @@ def create_bot_from_config(config: "Config") -> TradingBot:
         safe_address=config.safe_address,
         clob_api_url=config.clob.host,
         chain_id=config.clob.chain_id,
+        signature_type=config.clob.signature_type,
         dry_run=config.dry_run,
         creds_path=str(Path(config.data_dir) / "api_creds.json"),
     )

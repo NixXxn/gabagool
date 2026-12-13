@@ -24,21 +24,47 @@ Usage:
     signed = signer.sign_order(order)
 
 Notes:
-    - Uses EIP-712 typed data signing
-    - Signature type 2 = Gnosis Safe
+    - L1 auth is ClobAuthDomain, signed by the EOA
+    - Live orders are Exchange V3 deposit-wallet signatures (type 3)
     - USDC has 6 decimal places
 """
 
+import secrets
 import time
 from typing import Optional, Dict, Any
 from dataclasses import dataclass
+from eth_abi import encode as abi_encode
 from eth_account import Account
 from eth_account.messages import encode_typed_data
-from eth_utils import to_checksum_address
+from eth_utils import keccak, to_checksum_address
 
 
 # USDC has 6 decimal places
 USDC_DECIMALS = 6
+
+# Exchange V3 settles the live crypto books. Domain version "3".
+EXCHANGE_V3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+ZERO32 = "0x" + "00" * 32
+# Deposit-wallet orders (signature type 3).
+POLY_1271 = 3
+ORDER_TYPE_STRING = (
+    "Order(uint256 salt,address maker,address signer,uint256 tokenId,"
+    "uint256 makerAmount,uint256 takerAmount,uint8 side,uint8 signatureType,"
+    "uint256 timestamp,bytes32 metadata,bytes32 builder)"
+)
+_SOLADY_TYPE_STRING = (
+    "TypedDataSign(Order contents,string name,string version,uint256 chainId,"
+    "address verifyingContract,bytes32 salt)" + ORDER_TYPE_STRING
+)
+_DOMAIN_TYPE_STRING = (
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+)
+_ORDER_TYPE_HASH = keccak(text=ORDER_TYPE_STRING)
+_DOMAIN_TYPE_HASH = keccak(text=_DOMAIN_TYPE_STRING)
+_SOLADY_TYPE_HASH = keccak(text=_SOLADY_TYPE_STRING)
+_DEPOSIT_NAME_HASH = keccak(text="DepositWallet")
+_DEPOSIT_VERSION_HASH = keccak(text="1")
+_EXCHANGE_NAME_HASH = keccak(text="Polymarket CTF Exchange")
 
 
 @dataclass
@@ -52,9 +78,9 @@ class Order:
         size: Number of shares
         side: Order side ('BUY' or 'SELL')
         maker: The maker's wallet address (Safe/Proxy)
-        nonce: Unique order nonce (usually timestamp)
-        fee_rate_bps: Fee rate in basis points (usually 0)
-        signature_type: Signature type (2 = Gnosis Safe)
+        nonce: Unused on V3 orders. Kept so older callers still construct.
+        fee_rate_bps: Unused on V3 orders. Fees are set at match time.
+        signature_type: 3 = deposit wallet (POLY_1271)
     """
     token_id: str
     price: float
@@ -63,7 +89,7 @@ class Order:
     maker: str
     nonce: Optional[int] = None
     fee_rate_bps: int = 0
-    signature_type: int = 2
+    signature_type: int = POLY_1271
 
     def __post_init__(self):
         """Validate and normalize order parameters."""
@@ -80,9 +106,14 @@ class Order:
         if self.nonce is None:
             self.nonce = int(time.time())
 
-        # Convert to integers for blockchain
-        self.maker_amount = str(int(self.size * self.price * 10**USDC_DECIMALS))
-        self.taker_amount = str(int(self.size * 10**USDC_DECIMALS))
+        collateral = int(round(self.size * self.price * 10**USDC_DECIMALS))
+        shares = int(round(self.size * 10**USDC_DECIMALS))
+        if self.side == "BUY":
+            self.maker_amount = str(collateral)
+            self.taker_amount = str(shares)
+        else:
+            self.maker_amount = str(shares)
+            self.taker_amount = str(collateral)
         self.side_value = 0 if self.side == "BUY" else 1
 
 
@@ -105,29 +136,11 @@ class OrderSigner:
         domain: EIP-712 domain separator
     """
 
-    # Polymarket CLOB EIP-712 domain
+    # L1 auth domain. Orders use the Exchange V3 domain, not this one.
     DOMAIN = {
         "name": "ClobAuthDomain",
         "version": "1",
         "chainId": 137,  # Polygon mainnet
-    }
-
-    # Order type definition for EIP-712
-    ORDER_TYPES = {
-        "Order": [
-            {"name": "salt", "type": "uint256"},
-            {"name": "maker", "type": "address"},
-            {"name": "signer", "type": "address"},
-            {"name": "taker", "type": "address"},
-            {"name": "tokenId", "type": "uint256"},
-            {"name": "makerAmount", "type": "uint256"},
-            {"name": "takerAmount", "type": "uint256"},
-            {"name": "expiration", "type": "uint256"},
-            {"name": "nonce", "type": "uint256"},
-            {"name": "feeRateBps", "type": "uint256"},
-            {"name": "side", "type": "uint8"},
-            {"name": "signatureType", "type": "uint8"},
-        ]
     }
 
     def __init__(self, private_key: str, chain_id: int = 137):
@@ -150,6 +163,7 @@ class OrderSigner:
             raise ValueError(f"Invalid private key: {e}")
 
         self.address = self.wallet.address
+        self.chain_id = chain_id
         self.auth_domain = {**self.DOMAIN, "chainId": chain_id}
 
     @classmethod
@@ -223,60 +237,117 @@ class OrderSigner:
         signed = self.wallet.sign_message(signable)
         return "0x" + signed.signature.hex()
 
+    def _exchange_separator(self) -> bytes:
+        return keccak(abi_encode(
+            ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+            [
+                _DOMAIN_TYPE_HASH,
+                _EXCHANGE_NAME_HASH,
+                keccak(text="3"),
+                self.chain_id,
+                to_checksum_address(EXCHANGE_V3),
+            ],
+        ))
+
+    def _deposit_wallet_signature(self, message: Dict[str, Any], app_sep: bytes) -> str:
+        """ERC-7739 TypedDataSign wrapper. The EOA signs; the wallet is the order signer."""
+        def b32(hex_str: str) -> bytes:
+            return bytes.fromhex(hex_str.replace("0x", "").zfill(64))
+
+        contents_hash = keccak(abi_encode(
+            [
+                "bytes32", "uint256", "address", "address", "uint256",
+                "uint256", "uint256", "uint8", "uint8", "uint256", "bytes32", "bytes32",
+            ],
+            [
+                _ORDER_TYPE_HASH,
+                int(message["salt"]),
+                message["maker"],
+                message["signer"],
+                int(message["tokenId"]),
+                int(message["makerAmount"]),
+                int(message["takerAmount"]),
+                int(message["side"]),
+                int(message["signatureType"]),
+                int(message["timestamp"]),
+                b32(message["metadata"]),
+                b32(message["builder"]),
+            ],
+        ))
+        struct_hash = keccak(abi_encode(
+            ["bytes32", "bytes32", "bytes32", "bytes32", "uint256", "address", "bytes32"],
+            [
+                _SOLADY_TYPE_HASH,
+                contents_hash,
+                _DEPOSIT_NAME_HASH,
+                _DEPOSIT_VERSION_HASH,
+                self.chain_id,
+                message["signer"],
+                b32(ZERO32),
+            ],
+        ))
+        digest = keccak(b"\x19\x01" + app_sep + struct_hash)
+        inner = Account.unsafe_sign_hash(digest, self.wallet.key).signature.hex()
+        inner = inner[2:] if inner.startswith("0x") else inner
+        contents_type = ORDER_TYPE_STRING.encode("utf-8").hex()
+        contents_len = len(ORDER_TYPE_STRING).to_bytes(2, "big").hex()
+        return "0x" + inner + app_sep.hex() + contents_hash.hex() + contents_type + contents_len
+
     def sign_order(self, order: Order) -> Dict[str, Any]:
         """
-        Sign a Polymarket order.
+        Sign a deposit-wallet limit order for Exchange V3.
 
-        Args:
-            order: Order instance to sign
+        The API key belongs to this EOA. The order maker and signer are the
+        deposit wallet, and the signature is the ERC-7739 wrapper around an
+        EOA signature of that wallet's digest.
 
         Returns:
-            Dictionary containing order and signature
+            {"order": <wire order including signature>}
 
         Raises:
             SignerError: If signing fails
         """
+        if order.signature_type != POLY_1271:
+            raise SignerError(
+                f"signature type {order.signature_type} is not a deposit-wallet order"
+            )
         try:
-            # Build order message for EIP-712
-            order_message = {
-                "salt": 0,
-                "maker": to_checksum_address(order.maker),
-                "signer": self.address,
-                "taker": "0x0000000000000000000000000000000000000000",
+            wallet = to_checksum_address(order.maker)
+            salt = secrets.randbits(48)
+            ts_ms = int(time.time() * 1000)
+            message = {
+                "salt": salt,
+                "maker": wallet,
+                "signer": wallet,
                 "tokenId": int(order.token_id),
                 "makerAmount": int(order.maker_amount),
                 "takerAmount": int(order.taker_amount),
-                "expiration": 0,
-                "nonce": order.nonce,
-                "feeRateBps": order.fee_rate_bps,
                 "side": order.side_value,
-                "signatureType": order.signature_type,
+                "signatureType": POLY_1271,
+                "timestamp": ts_ms,
+                "metadata": ZERO32,
+                "builder": ZERO32,
             }
-
-            # Sign the order using EIP-712
-            signable = encode_typed_data(
-                domain_data=self.DOMAIN,
-                message_types=self.ORDER_TYPES,
-                message_data=order_message
-            )
-
-            signed = self.wallet.sign_message(signable)
-
+            signature = self._deposit_wallet_signature(message, self._exchange_separator())
             return {
                 "order": {
+                    "salt": salt,
+                    "maker": wallet,
+                    "signer": wallet,
                     "tokenId": order.token_id,
-                    "price": order.price,
-                    "size": order.size,
+                    "makerAmount": order.maker_amount,
+                    "takerAmount": order.taker_amount,
                     "side": order.side,
-                    "maker": order.maker,
-                    "nonce": order.nonce,
-                    "feeRateBps": order.fee_rate_bps,
-                    "signatureType": order.signature_type,
+                    "expiration": "0",
+                    "signatureType": POLY_1271,
+                    "timestamp": str(ts_ms),
+                    "metadata": ZERO32,
+                    "builder": ZERO32,
+                    "signature": signature,
                 },
-                "signature": "0x" + signed.signature.hex(),
-                "signer": self.address,
             }
-
+        except SignerError:
+            raise
         except Exception as e:
             raise SignerError(f"Failed to sign order: {e}")
 
@@ -288,7 +359,8 @@ class OrderSigner:
         side: str,
         maker: str,
         nonce: Optional[int] = None,
-        fee_rate_bps: int = 0
+        fee_rate_bps: int = 0,
+        signature_type: int = POLY_1271,
     ) -> Dict[str, Any]:
         """
         Sign an order from dictionary parameters.
@@ -313,6 +385,7 @@ class OrderSigner:
             maker=maker,
             nonce=nonce,
             fee_rate_bps=fee_rate_bps,
+            signature_type=signature_type,
         )
         return self.sign_order(order)
 

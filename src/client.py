@@ -164,6 +164,7 @@ class ApiClient(ThreadLocalSessionMixin):
         headers: Optional[Dict] = None,
         params: Optional[Dict] = None,
         retry_count: Optional[int] = None,
+        raw_body: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """
         Make HTTP request with error handling and retries.
@@ -200,15 +201,27 @@ class ApiClient(ThreadLocalSessionMixin):
                         params=params, timeout=self.timeout
                     )
                 elif method.upper() == "POST":
-                    response = session.post(
-                        url, headers=request_headers,
-                        json=data, params=params, timeout=self.timeout
-                    )
+                    post_kwargs = {
+                        "headers": request_headers,
+                        "params": params,
+                        "timeout": self.timeout,
+                    }
+                    if raw_body is not None:
+                        post_kwargs["data"] = raw_body
+                    else:
+                        post_kwargs["json"] = data
+                    response = session.post(url, **post_kwargs)
                 elif method.upper() == "DELETE":
-                    response = session.delete(
-                        url, headers=request_headers,
-                        json=data, params=params, timeout=self.timeout
-                    )
+                    delete_kwargs = {
+                        "headers": request_headers,
+                        "params": params,
+                        "timeout": self.timeout,
+                    }
+                    if raw_body is not None:
+                        delete_kwargs["data"] = raw_body
+                    else:
+                        delete_kwargs["json"] = data
+                    response = session.delete(url, **delete_kwargs)
                 else:
                     raise ApiError(f"Unsupported method: {method}")
 
@@ -271,8 +284,9 @@ class ClobClient(ApiClient):
         self,
         host: str = "https://clob.polymarket.com",
         chain_id: int = 137,
-        signature_type: int = 2,
+        signature_type: int = 3,
         funder: str = "",
+        address: str = "",
         api_creds: Optional[ApiCredentials] = None,
         timeout: int = 30
     ):
@@ -282,8 +296,9 @@ class ClobClient(ApiClient):
         Args:
             host: CLOB API host
             chain_id: Chain ID (137 for Polygon mainnet)
-            signature_type: Signature type (2 = Gnosis Safe)
-            funder: Funder/Safe address
+            signature_type: 3 = deposit wallet
+            funder: Deposit wallet that holds funds and is the order maker
+            address: EOA that owns the API key. L2 POLY_ADDRESS is this, not the funder.
             api_creds: User API credentials (optional)
             timeout: Request timeout
         """
@@ -292,6 +307,7 @@ class ClobClient(ApiClient):
         self.chain_id = chain_id
         self.signature_type = signature_type
         self.funder = funder
+        self.address = address
         self.api_creds = api_creds
 
     def _build_headers(
@@ -336,8 +352,13 @@ class ClobClient(ApiClient):
                     hashlib.sha256
                 ).hexdigest()
 
+            if not self.address:
+                raise AuthenticationError(
+                    "CLOB API key belongs to the signer EOA. "
+                    "Set ClobClient address to that key's owner."
+                )
             headers.update({
-                "POLY_ADDRESS": self.funder,
+                "POLY_ADDRESS": self.address,
                 "POLY_API_KEY": self.api_creds.api_key,
                 "POLY_TIMESTAMP": timestamp,
                 "POLY_PASSPHRASE": self.api_creds.passphrase,
@@ -374,6 +395,7 @@ class ClobClient(ApiClient):
         }
 
         response = self._request("GET", "/auth/derive-api-key", headers=headers)
+        self.address = signer.address
 
         return ApiCredentials(
             api_key=response.get("apiKey", ""),
@@ -408,6 +430,7 @@ class ClobClient(ApiClient):
         }
 
         response = self._request("POST", "/auth/api-key", headers=headers)
+        self.address = signer.address
 
         return ApiCredentials(
             api_key=response.get("apiKey", ""),
@@ -427,9 +450,9 @@ class ClobClient(ApiClient):
             ApiCredentials with api_key, secret, and passphrase
         """
         try:
-            return self.create_api_key(signer, nonce)
-        except Exception:
             return self.derive_api_key(signer, nonce)
+        except Exception:
+            return self.create_api_key(signer, nonce)
 
     def set_api_creds(self, creds: ApiCredentials) -> None:
         """Set API credentials for authenticated requests."""
@@ -591,6 +614,18 @@ class ClobClient(ApiClient):
             return result.get("data", [])
         return result if isinstance(result, list) else []
 
+    def _auth_request(
+        self,
+        method: str,
+        endpoint: str,
+        body: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """HMAC the compact JSON, then send those exact bytes."""
+        raw = "" if body is None else json.dumps(body, separators=(",", ":"))
+        headers = self._build_headers(method, endpoint, raw)
+        raw_body = None if body is None else raw.encode()
+        return self._request(method, endpoint, raw_body=raw_body, headers=headers)
+
     def post_order(
         self,
         signed_order: Dict[str, Any],
@@ -600,7 +635,7 @@ class ClobClient(ApiClient):
         Submit a signed order.
 
         Args:
-            signed_order: Order with signature from OrderSigner
+            signed_order: Wire order from OrderSigner, signature inside "order"
             order_type: Order type (GTC, GTD, FOK)
                 - GTC: Good Till Cancelled
                 - GTD: Good Till Date
@@ -609,28 +644,22 @@ class ClobClient(ApiClient):
         Returns:
             Response with order ID and status
         """
-        endpoint = "/order"
+        if not self.api_creds or not self.api_creds.is_valid():
+            raise AuthenticationError("API credentials are required to post an order")
 
-        # Build request body
+        order = dict(signed_order.get("order", signed_order))
+        if "signature" not in order and signed_order.get("signature"):
+            order["signature"] = signed_order["signature"]
+
+        # owner is the API key. The deposit wallet is order.maker, not this field.
         body = {
-            "order": signed_order.get("order", signed_order),
-            "owner": self.funder,
+            "order": order,
+            "owner": self.api_creds.api_key,
             "orderType": order_type,
+            "deferExec": False,
+            "postOnly": False,
         }
-
-        # Add signature
-        if "signature" in signed_order:
-            body["signature"] = signed_order["signature"]
-
-        body_json = json.dumps(body, separators=(',', ':'))
-        headers = self._build_headers("POST", endpoint, body_json)
-
-        return self._request(
-            "POST",
-            endpoint,
-            data=body,
-            headers=headers
-        )
+        return self._auth_request("POST", "/order", body)
 
     def cancel_order(self, order_id: str) -> Dict[str, Any]:
         """
@@ -642,17 +671,7 @@ class ClobClient(ApiClient):
         Returns:
             Cancellation response
         """
-        endpoint = "/order"
-        body = {"orderID": order_id}
-        body_json = json.dumps(body, separators=(',', ':'))
-        headers = self._build_headers("DELETE", endpoint, body_json)
-
-        return self._request(
-            "DELETE",
-            endpoint,
-            data=body,
-            headers=headers
-        )
+        return self._auth_request("DELETE", "/order", {"orderID": order_id})
 
     def cancel_orders(self, order_ids: List[str]) -> Dict[str, Any]:
         """
@@ -664,16 +683,7 @@ class ClobClient(ApiClient):
         Returns:
             Cancellation response with canceled and not_canceled lists
         """
-        endpoint = "/orders"
-        body_json = json.dumps(order_ids, separators=(',', ':'))
-        headers = self._build_headers("DELETE", endpoint, body_json)
-
-        return self._request(
-            "DELETE",
-            endpoint,
-            data=order_ids,
-            headers=headers
-        )
+        return self._auth_request("DELETE", "/orders", order_ids)
 
     def cancel_all_orders(self) -> Dict[str, Any]:
         """
@@ -682,14 +692,7 @@ class ClobClient(ApiClient):
         Returns:
             Cancellation response with canceled and not_canceled lists
         """
-        endpoint = "/cancel-all"
-        headers = self._build_headers("DELETE", endpoint)
-
-        return self._request(
-            "DELETE",
-            endpoint,
-            headers=headers
-        )
+        return self._auth_request("DELETE", "/cancel-all")
 
     def cancel_market_orders(
         self,
@@ -706,23 +709,12 @@ class ClobClient(ApiClient):
         Returns:
             Cancellation response with canceled and not_canceled lists
         """
-        endpoint = "/cancel-market-orders"
-        body = {}
-
+        body: Dict[str, Any] = {}
         if market:
             body["market"] = market
         if asset_id:
             body["asset_id"] = asset_id
-
-        body_json = json.dumps(body, separators=(',', ':')) if body else ""
-        headers = self._build_headers("DELETE", endpoint, body_json)
-
-        return self._request(
-            "DELETE",
-            endpoint,
-            data=body if body else None,
-            headers=headers
-        )
+        return self._auth_request("DELETE", "/cancel-market-orders", body or None)
 
 
 class GammaClient(ApiClient):

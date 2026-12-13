@@ -117,7 +117,7 @@ class ClobConfig:
     """CLOB (Central Limit Order Book) configuration."""
     host: str = "https://clob.polymarket.com"
     chain_id: int = 137
-    signature_type: int = 2  # Gnosis Safe
+    signature_type: int = 3  # deposit wallet
 
     def is_valid(self) -> bool:
         """Validate CLOB configuration."""
