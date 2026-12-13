@@ -31,7 +31,8 @@ Notes:
 
 import secrets
 import time
-from typing import Optional, Dict, Any
+from decimal import Decimal, ROUND_DOWN
+from typing import Optional, Dict, Any, Tuple
 from dataclasses import dataclass
 from eth_abi import encode as abi_encode
 from eth_account import Account
@@ -41,6 +42,31 @@ from eth_utils import keccak, to_checksum_address
 
 # USDC has 6 decimal places
 USDC_DECIMALS = 6
+# These books accept share sizes in 0.01 lots.
+SHARE_LOT = Decimal("0.01")
+
+
+def lot_amounts(price: float, size: float, side: str) -> Tuple[str, str, str]:
+    """Snap a buy or sell onto a 0.01 share lot.
+
+    Returns (size, maker_amount, taker_amount) in wire units.
+    A raw budget/price such as 50/0.46 is 108.69565 shares, which the
+    CLOB rejects. 156.25 is already a lot, so it is left unchanged.
+    """
+    side = side.upper()
+    shares = Decimal(str(size)).quantize(SHARE_LOT, rounding=ROUND_DOWN)
+    if shares <= 0:
+        raise ValueError(f"size {size} rounds below one lot")
+    quote_units = int(
+        (Decimal(str(price)) * shares * Decimal(10**USDC_DECIMALS))
+        .to_integral_value(rounding=ROUND_DOWN)
+    )
+    share_units = int(shares * Decimal(10**USDC_DECIMALS))
+    if side == "BUY":
+        maker_amount, taker_amount = quote_units, share_units
+    else:
+        maker_amount, taker_amount = share_units, quote_units
+    return f"{shares:.2f}", str(maker_amount), str(taker_amount)
 
 # Exchange V3 settles the live crypto books. Domain version "3".
 EXCHANGE_V3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
@@ -106,14 +132,10 @@ class Order:
         if self.nonce is None:
             self.nonce = int(time.time())
 
-        collateral = int(round(self.size * self.price * 10**USDC_DECIMALS))
-        shares = int(round(self.size * 10**USDC_DECIMALS))
-        if self.side == "BUY":
-            self.maker_amount = str(collateral)
-            self.taker_amount = str(shares)
-        else:
-            self.maker_amount = str(shares)
-            self.taker_amount = str(collateral)
+        self.size_str, self.maker_amount, self.taker_amount = lot_amounts(
+            self.price, self.size, self.side
+        )
+        self.size = float(self.size_str)
         self.side_value = 0 if self.side == "BUY" else 1
 
 

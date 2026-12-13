@@ -41,6 +41,18 @@ from dataclasses import dataclass, field
 from src.gamma_client import GammaClient, Market
 from src.nex import discover_markets, enabled
 from src.position_tracker import format_resolve
+from src.signer import lot_amounts
+
+# One pair (YES + NO) spends at most this fraction of spendable collateral.
+PAIR_BALANCE_FRACTION = 0.30
+MIN_ORDER_SHARES = 5.0
+
+
+def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> float:
+    """Dollars for one leg. The two legs together stay within `fraction` of available."""
+    if available <= 0 or fraction <= 0:
+        return 0.0
+    return available * fraction / 2.0
 
 
 @dataclass
@@ -115,12 +127,12 @@ class GabagoolStrategy:
         )
 
         self.logger.info(
-            "GabagoolStrategy initialized | %s | windows %s | YES=%.2f NO=%.2f | Size: $%.2f",
+            "GabagoolStrategy initialized | %s | windows %s | YES=%.2f NO=%.2f | pair cap %.0f%% of balance",
             ",".join(self.config.assets),
             ",".join(self.config.timeframes),
             self.config.yes_threshold,
             self.config.no_threshold,
-            self.config.trade_size,
+            PAIR_BALANCE_FRACTION * 100,
         )
 
     async def scan_opportunities(self) -> int:
@@ -262,12 +274,36 @@ class GabagoolStrategy:
         """
         market_id = market.id
 
-        # Risk validation
+        available = await asyncio.to_thread(self.bot.available_collateral)
+        budget = side_budget(available)
+        self.logger.info(
+            "Balance available $%.2f | pair cap %.0f%% = $%.2f | $%.2f per side",
+            available, PAIR_BALANCE_FRACTION * 100, available * PAIR_BALANCE_FRACTION, budget,
+        )
+        if budget <= 0:
+            self.logger.info("Skipping %s: no spendable balance", market_id[:16])
+            return False
+
+        # 0.01 share lots. 50/0.46 is 108.69565 and the CLOB rejects it.
+        yes_size, yes_maker, _yes_taker = lot_amounts(yes_price, budget / yes_price, "BUY")
+        no_size, no_maker, _no_taker = lot_amounts(no_price, budget / no_price, "BUY")
+        yes_shares = float(yes_size)
+        no_shares = float(no_size)
+        yes_cost = int(yes_maker) / 1_000_000
+        no_cost = int(no_maker) / 1_000_000
+        if yes_shares < MIN_ORDER_SHARES or no_shares < MIN_ORDER_SHARES:
+            self.logger.info(
+                "Skipping %s: lot below the %s-share minimum",
+                market_id[:16], MIN_ORDER_SHARES,
+            )
+            return False
+
+        # Risk validation uses the sized pair, not a fixed dollar amount.
         is_valid, reason = self.risk_manager.validate_arbitrage(
             market_id,
             yes_price,
             no_price,
-            self.config.trade_size,
+            (yes_cost + no_cost) / 2,
             self.position_tracker.active_positions
         )
 
@@ -277,10 +313,6 @@ class GabagoolStrategy:
                 market_id[:16], reason
             )
             return False
-
-        # Calculate position sizes
-        yes_shares = self.config.trade_size / yes_price
-        no_shares = self.config.trade_size / no_price
 
         self.logger.info(
             "Executing arbitrage: %s | YES: %.2f @ $%.4f | NO: %.2f @ $%.4f",
@@ -335,7 +367,12 @@ class GabagoolStrategy:
                     "BUY"
                 )
                 if not no_order:
-                    self.logger.error("Failed to place NO order - YES order still active!")
+                    yes_id = yes_order.get("orderID", "")
+                    self.logger.error(
+                        "NO order rejected, cancelling YES %s", yes_id
+                    )
+                    if yes_id and not str(yes_id).startswith("dry_run_"):
+                        await asyncio.to_thread(self.bot.cancel_order, yes_id)
                     return False
                 self.logger.info("NO order placed: %s", no_order.get("orderID", ""))
 
@@ -343,7 +380,7 @@ class GabagoolStrategy:
             self.position_tracker.add_yes_position(
                 market_id=market_id,
                 shares=yes_shares,
-                cost=self.config.trade_size,
+                cost=yes_cost,
                 yes_token_id=market.yes_token_id,
                 no_token_id=market.no_token_id,
                 resolves_at=market.end_date,
@@ -353,7 +390,7 @@ class GabagoolStrategy:
             self.position_tracker.add_no_position(
                 market_id=market_id,
                 shares=no_shares,
-                cost=self.config.trade_size
+                cost=no_cost
             )
 
             # Record in stats
@@ -363,17 +400,17 @@ class GabagoolStrategy:
                 yes_price=yes_price,
                 no_price=no_price,
                 profit_margin=profit_margin,
-                trade_size=self.config.trade_size
+                trade_size=(yes_cost + no_cost) / 2
             )
 
             # Save to database
             self.db.save_trade(
                 market_id, "YES", yes_shares, yes_price,
-                self.config.trade_size, yes_order.get("orderID")
+                yes_cost, yes_order.get("orderID")
             )
             self.db.save_trade(
                 market_id, "NO", no_shares, no_price,
-                self.config.trade_size, no_order.get("orderID")
+                no_cost, no_order.get("orderID")
             )
 
             # Save position

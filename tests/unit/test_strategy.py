@@ -16,7 +16,7 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from strategies.gabagool_strategy import GabagoolStrategy, StrategyConfig
+from strategies.gabagool_strategy import GabagoolStrategy, StrategyConfig, side_budget
 
 
 class TestStrategyConfig(unittest.TestCase):
@@ -30,6 +30,8 @@ class TestStrategyConfig(unittest.TestCase):
         self.assertEqual(config.max_combined_cost, 0.97)
         self.assertEqual(config.min_profit_margin, 0.02)
         self.assertEqual(config.trade_size, 5.0)
+        self.assertEqual(side_budget(100), 15.0)
+        self.assertEqual(side_budget(0), 0.0)
         self.assertEqual(config.assets, ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"])
         self.assertEqual(config.timeframes, ["5m", "15m", "1h"])
 

@@ -307,6 +307,24 @@ class TradingBot:
             self.logger.error("Failed to get orders: %s", e)
             return []
 
+    def available_collateral(self) -> float:
+        """Spendable pUSD, after collateral locked in resting buys."""
+        try:
+            self.clob.get_collateral_balance(refresh=True)
+        except ApiError as e:
+            self.logger.warning("Balance refresh failed: %s", e)
+        data = self.clob.get_collateral_balance()
+        balance = int(data.get("balance") or 0) / 1_000_000
+        locked = 0.0
+        for row in self.get_open_orders():
+            if str(row.get("side") or "BUY").upper() != "BUY":
+                continue
+            price = float(row.get("price") or 0)
+            original = float(row.get("original_size") or row.get("size") or 0)
+            matched = float(row.get("size_matched") or 0)
+            locked += max(0.0, original - matched) * price
+        return max(0.0, balance - locked)
+
     def get_trades(
         self,
         token_id: Optional[str] = None,

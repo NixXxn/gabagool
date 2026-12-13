@@ -236,10 +236,18 @@ class ApiClient(ThreadLocalSessionMixin):
                 return response.json() if response.text else {}
 
             except requests.exceptions.HTTPError as e:
+                detail = ""
+                if e.response is not None and e.response.text:
+                    detail = e.response.text[:300].replace("\n", " ")
                 if e.response is not None and e.response.status_code == 429:
-                    raise RateLimitError("Rate limit exceeded")
+                    raise RateLimitError(detail or "Rate limit exceeded")
                 last_error = e
-                self.logger.warning(f"HTTP error (attempt {attempt + 1}): {e}")
+                self.logger.warning(
+                    "HTTP error (attempt %s): %s %s", attempt + 1, e, detail
+                )
+                # A 400 is the order itself. Retrying posts the same body.
+                if e.response is not None and 400 <= e.response.status_code < 500:
+                    raise ApiError(f"{e} {detail}".strip())
 
             except requests.exceptions.RequestException as e:
                 last_error = e
@@ -613,6 +621,20 @@ class ClobClient(ApiClient):
         if isinstance(result, dict) and "data" in result:
             return result.get("data", [])
         return result if isinstance(result, list) else []
+
+    def get_collateral_balance(self, refresh: bool = False) -> Dict[str, Any]:
+        """pUSD the deposit wallet can spend. Query string stays out of the HMAC."""
+        endpoint = "/balance-allowance/update" if refresh else "/balance-allowance"
+        headers = self._build_headers("GET", endpoint)
+        return self._request(
+            "GET",
+            endpoint,
+            headers=headers,
+            params={
+                "asset_type": "COLLATERAL",
+                "signature_type": self.signature_type,
+            },
+        )
 
     def _auth_request(
         self,

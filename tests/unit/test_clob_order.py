@@ -10,7 +10,14 @@ from eth_account import Account
 from eth_utils import to_checksum_address
 
 from src.client import ApiCredentials, ClobClient
-from src.signer import EXCHANGE_V3, ORDER_TYPE_STRING, POLY_1271, OrderSigner, SignerError
+from src.signer import (
+    EXCHANGE_V3,
+    ORDER_TYPE_STRING,
+    POLY_1271,
+    OrderSigner,
+    SignerError,
+    lot_amounts,
+)
 
 # ExchangeV3 domainSeparator() on Polygon.
 _V3_SEPARATOR = "466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095b"
@@ -57,6 +64,12 @@ class DepositWalletOrderTest(unittest.TestCase):
         digest = self._digest(order, raw)
         recovered = Account._recover_hash(digest, signature=raw[:65])
         self.assertEqual(recovered, self.eoa)
+
+    def test_fractional_budget_rounds_down_to_a_lot(self):
+        size, maker, taker = lot_amounts(0.46, 50 / 0.46, "BUY")
+        self.assertEqual(size, "108.69")
+        self.assertEqual(maker, "49997400")
+        self.assertEqual(taker, "108690000")
 
     def test_sell_order_pays_shares(self):
         signed = self.signer.sign_order_dict(
