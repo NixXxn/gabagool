@@ -153,11 +153,11 @@ class GabagoolConfig:
     max_daily_drawdown_pct: float = 0.15
     min_wallet_balance: float = 10.0
 
-    # Target markets. Live books: 5m, 15m, and 1h for each coin.
+    # Target markets. 15m and 1h. 5m books were the one-sided fills.
     target_assets: List[str] = field(default_factory=lambda: [
         "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"
     ])
-    market_timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
+    market_timeframes: List[str] = field(default_factory=lambda: ["15m", "1h"])
     market_duration_minutes: int = 15
 
 

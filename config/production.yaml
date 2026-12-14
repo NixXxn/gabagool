@@ -74,7 +74,6 @@ gabagool:
     - BNB
     - HYPE
   market_timeframes:
-    - 5m
     - 15m
     - 1h
   market_duration_minutes: 15

@@ -17,7 +17,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from src.config import Config
-from strategies.gabagool_strategy import GabagoolStrategy, StrategyConfig, winner_ran, side_budget
+from strategies.gabagool_strategy import (
+    GabagoolStrategy, StrategyConfig, ask_depth, winner_ran, side_budget,
+)
 
 
 class TestStrategyConfig(unittest.TestCase):
@@ -36,7 +38,7 @@ class TestStrategyConfig(unittest.TestCase):
         self.assertTrue(winner_ran(0.32, 0.48))
         self.assertFalse(winner_ran(0.32, 0.47))
         self.assertEqual(config.assets, ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"])
-        self.assertEqual(config.timeframes, ["5m", "15m", "1h"])
+        self.assertEqual(config.timeframes, ["15m", "1h"])
 
     def test_custom_config(self):
         """Test custom configuration."""
@@ -63,6 +65,7 @@ class TestLoadedProfiles(unittest.TestCase):
             self.assertEqual(gabagool.max_combined_cost, 0.96, name)
             self.assertEqual(gabagool.min_profit_margin, 0.03, name)
             self.assertEqual(gabagool.max_concurrent_arbitrages, 3, name)
+            self.assertEqual(gabagool.market_timeframes, ["15m", "1h"], name)
 
 
 class TestBuysNear(unittest.TestCase):
@@ -141,6 +144,18 @@ class TestGabagoolStrategy(unittest.TestCase):
             risk_manager=self.mock_risk_manager,
             stats_tracker=self.mock_stats_tracker,
             db=self.mock_db
+        )
+
+    def test_rejects_dust_and_thin_asks(self):
+        self.assertFalse(self.strategy._is_opportunity(0.09, 0.09))
+        self.assertFalse(self.strategy._is_opportunity(0.45, 0.11))
+        self.assertEqual(
+            ask_depth({"asks": [{"price": "0.40", "size": "3"}, {"price": "0.45", "size": "8"}]}, 0.40),
+            3.0,
+        )
+        self.assertEqual(
+            ask_depth({"asks": [{"price": "0.40", "size": "3"}, {"price": "0.45", "size": "8"}]}, 0.45),
+            11.0,
         )
 
     def test_is_opportunity_valid(self):

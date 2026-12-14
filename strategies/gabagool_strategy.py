@@ -46,6 +46,8 @@ from src.signer import lot_amounts
 # One pair (YES + NO) spends at most this fraction of spendable collateral.
 PAIR_BALANCE_FRACTION = 0.30
 MIN_ORDER_SHARES = 5.0
+# Asks under this are leftover dust. Live history filled one side of those books and never the other.
+MIN_LEG_PRICE = 0.30
 # A lone filled leg this far above its buy price cancels the resting opposite order.
 WINNER_GAIN = 0.50
 
@@ -55,6 +57,21 @@ def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> fl
     if available <= 0 or fraction <= 0:
         return 0.0
     return available * fraction / 2.0
+
+
+def ask_depth(book: Dict[str, Any], limit_price: float) -> float:
+    """Shares offered at or below the price we are willing to pay."""
+    total = 0.0
+    for level in book.get("asks") or []:
+        if isinstance(level, dict):
+            price = float(level.get("price") or 0)
+            size = float(level.get("size") or 0)
+        else:
+            price = float(level[0])
+            size = float(level[1])
+        if 0 < price <= limit_price + 1e-9:
+            total += size
+    return total
 
 
 def winner_ran(entry: float, current: float, gain: float = WINNER_GAIN) -> bool:
@@ -100,7 +117,7 @@ class StrategyConfig:
     assets: List[str] = field(default_factory=lambda: [
         "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"
     ])
-    timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
+    timeframes: List[str] = field(default_factory=lambda: ["15m", "1h"])
     min_time_to_resolution: int = 120
 
 
@@ -151,7 +168,7 @@ class GabagoolStrategy:
             min_profit_margin=config.get("min_profit_margin", 0.03),
             trade_size=config.get("trade_size", 5.0),
             assets=config.get("assets", ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]),
-            timeframes=config.get("timeframes", ["5m", "15m", "1h"]),
+            timeframes=config.get("timeframes", ["15m", "1h"]),
             min_time_to_resolution=config.get("min_time_to_resolution", 120),
         )
 
@@ -329,6 +346,8 @@ class GabagoolStrategy:
             True if opportunity exists
         """
         # Both prices must be below thresholds
+        if yes_price < MIN_LEG_PRICE or no_price < MIN_LEG_PRICE:
+            return False
         if yes_price >= self.config.yes_threshold:
             return False
         if no_price >= self.config.no_threshold:
@@ -374,6 +393,9 @@ class GabagoolStrategy:
             True if arbitrage executed successfully
         """
         market_id = market.id
+        if market_id in self.position_tracker.active_positions:
+            self.logger.info("Skipping %s: position already open", market_id[:16])
+            return False
 
         available = await asyncio.to_thread(self.bot.available_collateral)
         budget = side_budget(available)
@@ -396,6 +418,18 @@ class GabagoolStrategy:
             self.logger.info(
                 "Skipping %s: lot below the %s-share minimum",
                 market_id[:16], MIN_ORDER_SHARES,
+            )
+            return False
+
+        yes_book = await asyncio.to_thread(self.bot.get_order_book, market.yes_token_id)
+        no_book = await asyncio.to_thread(self.bot.get_order_book, market.no_token_id)
+        if (
+            ask_depth(yes_book, yes_price) < yes_shares
+            or ask_depth(no_book, no_price) < no_shares
+        ):
+            self.logger.info(
+                "Skipping %s: one ask is thinner than the order",
+                market_id[:16],
             )
             return False
 
@@ -453,27 +487,27 @@ class GabagoolStrategy:
                     market.yes_token_id,
                     yes_price,
                     yes_shares,
-                    "BUY"
+                    "BUY",
+                    "FOK",
                 )
                 if not yes_order:
-                    self.logger.error("Failed to place YES order")
+                    self.logger.info("YES FOK missed %s", market_id[:16])
                     return False
                 self.logger.info("YES order placed: %s", yes_order.get("orderID", ""))
-                await asyncio.sleep(0.5)
                 no_order = await asyncio.to_thread(
                     self.bot.place_order,
                     market.no_token_id,
                     no_price,
                     no_shares,
-                    "BUY"
+                    "BUY",
+                    "FOK",
                 )
                 if not no_order:
-                    yes_id = yes_order.get("orderID", "")
                     self.logger.error(
-                        "NO order rejected, cancelling YES %s", yes_id
+                        "NO FOK missed %s after YES filled, selling the YES leg",
+                        market_id[:16],
                     )
-                    if yes_id and not str(yes_id).startswith("dry_run_"):
-                        await asyncio.to_thread(self.bot.cancel_order, yes_id)
+                    await self._flatten(market.yes_token_id, yes_shares)
                     return False
                 self.logger.info("NO order placed: %s", no_order.get("orderID", ""))
 
@@ -532,6 +566,22 @@ class GabagoolStrategy:
         except Exception as e:
             self.logger.error("Arbitrage execution failed: %s", e)
             return False
+
+    async def _flatten(self, token_id: str, shares: float) -> None:
+        """Sell a leg that filled while its pair did not."""
+        if shares < MIN_ORDER_SHARES:
+            self.logger.error("Lone fill %.2f shares is below the sell minimum", shares)
+            return
+        bid = await asyncio.to_thread(self.bot.get_price, token_id, "SELL")
+        if bid <= 0:
+            self.logger.error("No bid to flatten token %s", token_id[:16])
+            return
+        self.logger.info("Flattening lone fill: SELL %.2f @ $%.4f", shares, bid)
+        sold = await asyncio.to_thread(
+            self.bot.place_order, token_id, bid, shares, "SELL", "FOK"
+        )
+        if not sold:
+            self.logger.error("Flatten FOK missed for %s", token_id[:16])
 
     def get_status(self) -> Dict[str, Any]:
         """Get strategy status summary."""
