@@ -183,6 +183,20 @@ class TradingDatabase:
         self._ensure_column("maker_legs", "hedge_booked", "REAL DEFAULT 0")
         self._ensure_column("positions", "realized", "REAL DEFAULT 0")
 
+        # Accumulate mode: the resting limit on the lighter side of a window.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS acc_hedges (
+                market_id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                side TEXT NOT NULL,
+                token_id TEXT NOT NULL,
+                price REAL NOT NULL,
+                size REAL NOT NULL,
+                booked REAL DEFAULT 0,
+                resolves_at REAL DEFAULT 0
+            )
+        """)
+
         # Every fill with the fair value at that moment and the mid after it.
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS ledger (
@@ -548,6 +562,24 @@ class TradingDatabase:
             (hedged_shares, market_id),
         )
         self.conn.commit()
+
+    def acc_hedge_save(self, row: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO acc_hedges
+                (market_id, order_id, side, token_id, price, size, booked, resolves_at)
+            VALUES (:market_id, :order_id, :side, :token_id, :price, :size, :booked, :resolves_at)
+            """,
+            row,
+        )
+        self.conn.commit()
+
+    def acc_hedge_clear(self, market_id: str) -> None:
+        self.conn.execute("DELETE FROM acc_hedges WHERE market_id = ?", (market_id,))
+        self.conn.commit()
+
+    def acc_hedges_open(self) -> list:
+        return [dict(row) for row in self.conn.execute("SELECT * FROM acc_hedges").fetchall()]
 
     def ledger_add(
         self,

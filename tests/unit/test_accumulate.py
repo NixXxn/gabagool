@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from src.position_tracker import ArbitragePosition, PositionTracker
-from strategies.accumulate import AccumulateConfig, Holding, plan_buy, plan_sell
+from strategies.accumulate import AccumulateConfig, Holding, hedge_target, plan_buy, plan_sell
 from strategies.gabagool_strategy import GabagoolStrategy
 
 CFG = AccumulateConfig()
@@ -141,10 +141,40 @@ def _market():
 def test_accumulator_buys_value_and_books_it():
     strategy, bot, tracker = _strategy(0.62)
     assert asyncio.run(strategy.accumulator.step(_market(), True)) is True
-    assert bot.orders == [("yes", 0.55, 5.0, "BUY", "FOK")]
+    assert bot.orders[0] == ("yes", 0.55, 5.0, "BUY", "FOK")
+    # The other side rests right away at the price that keeps the pair under $0.96.
+    assert bot.orders[1] == ("no", 0.40, 5.0, "BUY", "GTC")
     pos = tracker.get_position("0xm")
     assert pos.yes_shares == 5.0 and pos.no_shares == 0
     assert strategy.db.ledger[0][5] == "BUY" and strategy.db.ledger[0][6] == "value"
+    assert strategy.accumulator.hedges["0xm"]["side"] == "NO"
+
+
+def test_hedge_limit_fills_and_pairs_the_window():
+    strategy, bot, tracker = _strategy(0.62)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    bot.books["no"]["asks"] = [{"price": "0.40", "size": "100"}]
+    strategy.accumulator.cfg.value_edge = 0.50
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    pos = tracker.get_position("0xm")
+    assert pos.no_shares == 5.0 and abs(pos.no_total_cost - 2.0) < 1e-9
+    assert "0xm" not in strategy.accumulator.hedges
+    assert pos.yes_total_cost + pos.no_total_cost <= 0.96 * 5 + 1e-9
+
+
+def test_hedge_is_pulled_when_the_held_side_runs():
+    strategy, bot, tracker = _strategy(0.62)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    strategy.spot_feed.fair = 0.90
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    assert "0xm" not in strategy.accumulator.hedges
+    assert "0xm" in strategy.accumulator._hedge_done
+
+
+def test_hedge_target_prices_the_pair_at_the_cap():
+    assert hedge_target(Holding(yes_shares=10, yes_cost=4.2), 0.96) == ("NO", 0.54, 10.0)
+    assert hedge_target(Holding(yes_shares=10, yes_cost=4.2, no_shares=6, no_cost=3.0), 0.96) is None
+    assert hedge_target(Holding(no_shares=5, no_cost=4.9), 0.96) is None
 
 
 def test_accumulator_waits_without_fair_value():

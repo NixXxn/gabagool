@@ -46,6 +46,11 @@ LATE_MIN_FAIR = 0.97
 LATE_MAX_ASK = 0.95
 LATE_EDGE = 0.02
 TICK = Decimal("0.01")
+# The resting hedge is pulled this close to the end; it cannot pair after resolution.
+HEDGE_MIN_LEFT = 20.0
+# The filled side this far up, or this likely by the model, keeps the window one-sided.
+HEDGE_CANCEL_GAIN = 0.50
+HEDGE_CANCEL_FAIR = 0.85
 
 
 def fee_per_share(price: float, rate: float) -> float:
@@ -94,7 +99,7 @@ class Plan:
 
 
 def _down(value: float) -> float:
-    return float(Decimal(str(value)).quantize(TICK, rounding=ROUND_DOWN))
+    return float(Decimal(str(round(value, 6))).quantize(TICK, rounding=ROUND_DOWN))
 
 
 def _up(value: float) -> float:
@@ -182,6 +187,22 @@ def plan_buy(
     return None
 
 
+def hedge_target(holding: Holding, max_combined: float) -> Optional[Tuple[str, float, float]]:
+    """(lighter side, limit, shares) that pairs every unpaired share at max_combined or less.
+
+    A resting limit fills as maker, so there is no fee in the price.
+    """
+    for heavy in ("YES", "NO"):
+        excess = holding.shares(heavy) - holding.shares(_other(heavy))
+        if excess + 1e-9 < MIN_SHARES:
+            continue
+        price = min(_down(max_combined - holding.avg(heavy)), 0.99)
+        if price < 0.01:
+            return None
+        return _other(heavy), price, _down(excess)
+    return None
+
+
 def plan_sell(
     fair_up: float,
     bids: Dict[str, float],
@@ -254,6 +275,14 @@ class Accumulator:
         self._caps: Dict[str, Tuple[float, float]] = {}
         self._merge_checked: Dict[str, float] = {}
         self._late_spent: Dict[str, float] = {}
+        self.hedges: Dict[str, dict] = {}
+        self._hedge_done: set = set()
+        loader = getattr(self.s.db, "acc_hedges_open", None)
+        try:
+            for row in loader() if callable(loader) else []:
+                self.hedges[str(row["market_id"])] = dict(row)
+        except Exception:
+            self.hedges = {}
         self._no_fair_noted = False
 
     def holding(self, market_id: str) -> Holding:
@@ -290,6 +319,8 @@ class Accumulator:
             end = end.replace(tzinfo=timezone.utc)
         now = time.time()
         left = end.timestamp() - now
+        if left < HEDGE_MIN_LEFT and market.id in self.hedges:
+            await self._drop_hedge(market.id, "window ending")
         if left < LATE_MIN_LEFT:
             return False
         feed = self.s.spot_feed
@@ -299,11 +330,12 @@ class Accumulator:
         if self.s.recorder is not None:
             spot = feed.price(market.asset, now) if feed is not None and market.asset else None
             self.s.recorder.record(market, yes_book, no_book, spot, fair_up, now)
+        hedged = await self._sync_hedge(market, {"YES": yes_book, "NO": no_book}, fair_up, left)
         if fair_up is None:
             if not self._no_fair_noted:
                 self.logger.info("No fair value yet (spot feed warming up); accumulate waits")
                 self._no_fair_noted = True
-            return False
+            return hedged
         self._no_fair_noted = False
 
         yes_mid = mid_of(yes_book)
@@ -312,7 +344,7 @@ class Accumulator:
                 "Fair $%.3f vs mid $%.3f on %s: model not trusted here",
                 fair_up, yes_mid, market.slug or market.id[:16],
             )
-            return False
+            return hedged
 
         books = {"YES": yes_book, "NO": no_book}
         tokens = {"YES": market.yes_token_id, "NO": market.no_token_id}
@@ -327,10 +359,13 @@ class Accumulator:
             holding,
         )
         if sell is not None:
-            return await self._sell(market, sell, tokens[sell.side], fair[sell.side], books[sell.side])
+            sold = await self._sell(market, sell, tokens[sell.side], fair[sell.side], books[sell.side])
+            if sold:
+                await self._sync_hedge(market, books, fair_up, left)
+            return sold or hedged
 
         if not allow_new or not self._room_for_new_window(market.id):
-            return False
+            return hedged
         rate = self.s.fee_rate(market.slug or "")
         asks = {side: tops[side][2] for side in books}
         depths = {side: depth_at(books[side], "asks", asks[side]) for side in books}
@@ -341,8 +376,179 @@ class Accumulator:
             lag=move is not None and abs(move) >= LAG_MOVE,
         )
         if plan is None:
-            return False
-        return await self._buy(market, plan, tokens[plan.side], fair[plan.side], books[plan.side], rate)
+            return hedged
+        bought = await self._buy(market, plan, tokens[plan.side], fair[plan.side], books[plan.side], rate)
+        if bought:
+            await self._sync_hedge(market, books, fair_up, left)
+        return bought or hedged
+
+    async def _sync_hedge(self, market: Any, books: Dict[str, Any], fair_up: Optional[float], left: float) -> bool:
+        """Keep one resting limit on the lighter side sized to the unpaired shares.
+
+        Returns True when the limit bought something since the last scan.
+        """
+        row = self.hedges.get(market.id)
+        filled = False
+        if row is not None:
+            filled = await self._book_hedge_fills(row, books)
+            row = self.hedges.get(market.id)
+        holding = self.holding(market.id)
+        target = hedge_target(holding, self.cfg.max_combined_cost)
+        if market.id in self._hedge_done:
+            if row is not None:
+                await self._drop_hedge(market.id, "kept one-sided")
+            return filled
+        if target is not None:
+            heavy = _other(target[0])
+            if self._heavy_ran(holding, heavy, books.get(heavy) or {}, fair_up):
+                self._hedge_done.add(market.id)
+                if row is not None:
+                    await self._drop_hedge(market.id, f"{heavy} up 50% or fair >= {HEDGE_CANCEL_FAIR:.2f}")
+                return filled
+        if row is not None:
+            remaining = float(row["size"]) - float(row["booked"] or 0)
+            same = (
+                target is not None
+                and target[0] == row["side"]
+                and abs(target[1] - float(row["price"])) < 0.005
+                and abs(target[2] - remaining) < 1.0
+            )
+            if same:
+                return filled
+            await self._drop_hedge(market.id, "size or price changed")
+        if target is None or left < HEDGE_MIN_LEFT:
+            return filled
+        side, price, shares = target
+        ask = top_of_book(books.get(side) or {})[2]
+        if 0 < ask <= price:
+            # It would cross the book; the pair buy takes it as a taker instead.
+            return filled
+        try:
+            size_s, _, _ = lot_amounts(price, shares, "BUY")
+        except ValueError:
+            return filled
+        size = float(size_s)
+        if size + 1e-9 < MIN_SHARES:
+            return filled
+        token = market.yes_token_id if side == "YES" else market.no_token_id
+        placed = await asyncio.to_thread(
+            self.s.bot.place_order, token, price, size, "BUY", "GTC", "0", True,
+        )
+        if not placed:
+            self.logger.info("Hedge limit rejected on %s", market.slug or market.id[:16])
+            return filled
+        order_id = str(placed.get("orderID") or placed.get("id") or "")
+        if not order_id:
+            return filled
+        end = market.end_date
+        if end is not None and end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        row = {
+            "market_id": market.id, "order_id": order_id, "side": side, "token_id": token,
+            "price": price, "size": size, "booked": 0.0,
+            "resolves_at": end.timestamp() if end is not None else 0.0,
+        }
+        self.hedges[market.id] = row
+        self._db("acc_hedge_save", row)
+        self.logger.info(
+            "Hedge limit %s %.2f @ $%.2f (pair <= $%.2f) | %s",
+            side, size, price, self.cfg.max_combined_cost, market.slug or market.id[:16],
+        )
+        return filled
+
+    def _heavy_ran(self, holding: Holding, heavy: str, book: Dict[str, Any], fair_up: Optional[float]) -> bool:
+        avg = holding.avg(heavy)
+        bid = top_of_book(book)[0]
+        if avg > 0 and bid >= avg * (1.0 + HEDGE_CANCEL_GAIN):
+            return True
+        if fair_up is not None:
+            fair = fair_up if heavy == "YES" else 1.0 - fair_up
+            return fair >= HEDGE_CANCEL_FAIR
+        return False
+
+    async def _book_hedge_fills(self, row: dict, books: Optional[Dict[str, Any]] = None) -> bool:
+        """Add what the resting limit bought to the position. Clears the row once it is done."""
+        order_id = str(row["order_id"])
+        booked = float(row["booked"] or 0)
+        size = float(row["size"])
+        price = float(row["price"])
+        if order_id.startswith("dry_run_"):
+            book = (books or {}).get(row["side"]) if books else None
+            ask = top_of_book(book)[2] if book else 0.0
+            matched = size if 0 < ask <= price else booked
+            still_open = matched < size
+        else:
+            order = await asyncio.to_thread(self.s.bot.get_order, order_id)
+            if not order:
+                return False
+            matched = booked
+            for key in ("size_matched", "sizeMatched"):
+                if order.get(key) not in (None, ""):
+                    matched = float(order[key])
+                    break
+            status = str(order.get("status") or "").lower()
+            still_open = status in {"live", "open", "delayed", "unmatched"} and matched < size - 1e-6
+        delta = matched - booked
+        filled = False
+        if delta >= 0.01:
+            position = self.s.position_tracker.get_position(row["market_id"])
+            adder = (
+                self.s.position_tracker.add_yes_position if row["side"] == "YES"
+                else self.s.position_tracker.add_no_position
+            )
+            adder(
+                market_id=row["market_id"],
+                shares=delta,
+                cost=delta * price,
+                yes_token_id=getattr(position, "yes_token_id", "") if position else "",
+                no_token_id=getattr(position, "no_token_id", "") if position else "",
+            )
+            position = self.s.position_tracker.get_position(row["market_id"])
+            if position is not None:
+                self.s.db.save_position(position)
+            self.s.db.save_trade(row["market_id"], row["side"], delta, price, delta * price, order_id)
+            market = self.markets.get(row["market_id"])
+            if market is not None:
+                self._ledger(market, row["side"], row["token_id"], "BUY", "hedge", price, delta, None, None)
+            self.logger.info("Hedge limit filled %s %.2f @ $%.2f", row["side"], delta, price)
+            row["booked"] = matched
+            filled = True
+        if still_open:
+            if filled:
+                self._db("acc_hedge_save", row)
+        else:
+            self.hedges.pop(row["market_id"], None)
+            self._db("acc_hedge_clear", row["market_id"])
+        return filled
+
+    async def _drop_hedge(self, market_id: str, reason: str) -> None:
+        row = self.hedges.get(market_id)
+        if row is None:
+            return
+        order_id = str(row["order_id"])
+        if not order_id.startswith("dry_run_"):
+            await asyncio.to_thread(self.s.bot.cancel_order, order_id)
+            await self._book_hedge_fills(row)
+        self.hedges.pop(market_id, None)
+        self._db("acc_hedge_clear", market_id)
+        self.logger.info("Hedge limit cancelled (%s) on %s", reason, market_id[:16])
+
+    async def sweep_hedges(self) -> None:
+        """Cancel resting hedges of windows that are ending or no longer scanned."""
+        now = time.time()
+        for market_id, row in list(self.hedges.items()):
+            end = float(row.get("resolves_at") or 0)
+            if end and now > end - HEDGE_MIN_LEFT:
+                await self._drop_hedge(market_id, "window ending")
+
+    def _db(self, name: str, *args) -> None:
+        method = getattr(self.s.db, name, None)
+        if not callable(method):
+            return
+        try:
+            method(*args)
+        except Exception as exc:
+            self.logger.debug("%s failed: %s", name, exc)
 
     async def _budgets(self, market_id: str, holding: Holding) -> Tuple[float, float]:
         cap = self._caps.get(market_id)

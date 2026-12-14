@@ -625,6 +625,10 @@ class GabagoolStrategy:
     async def _housekeeping(self) -> None:
         """Ledger markouts and pair merges. Neither may stop the scan."""
         try:
+            await self.accumulator.sweep_hedges()
+        except Exception as e:
+            self.logger.error("Hedge sweep failed: %s", e)
+        try:
             await self.accumulator.markouts()
         except Exception as e:
             self.logger.debug("Markouts failed: %s", e)
