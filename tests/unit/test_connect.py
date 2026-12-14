@@ -12,11 +12,13 @@ _KEY = "0x" + "11" * 32
 
 class ConnectRefreshTest(unittest.TestCase):
     def _bot(self, directory: str) -> TradingBot:
-        return TradingBot(BotConfig(
+        bot = TradingBot(BotConfig(
             private_key=_KEY,
             safe_address=_KEY,
             creds_path=str(Path(directory) / "api_creds.json"),
         ))
+        bot.clob.sync_time = lambda: 0
+        return bot
 
     def test_rejected_cache_is_replaced_by_derive(self):
         with tempfile.TemporaryDirectory() as directory:

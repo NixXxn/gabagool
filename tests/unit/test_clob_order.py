@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 import unittest
 
 from eth_account import Account
@@ -86,6 +87,23 @@ class DepositWalletOrderTest(unittest.TestCase):
                 token_id="12345", price=0.4, size=5, side="BUY",
                 maker=_WALLET, signature_type=2,
             )
+
+    def test_clock_offset_shifts_the_l2_timestamp(self):
+        secret = base64.urlsafe_b64encode(b"supersecret!!").decode()
+        client = ClobClient(address=self.eoa)
+        client.set_api_creds(ApiCredentials("api-key-id", secret, "pass"))
+        client.clock_offset = 240
+        before = int(time.time())
+        stamp = int(client._build_headers("GET", "/data/orders")["POLY_TIMESTAMP"])
+        self.assertGreaterEqual(stamp, before + 240)
+        self.assertLess(stamp, before + 250)
+
+    def test_sync_time_reads_the_server_clock(self):
+        client = ClobClient(address=self.eoa)
+        client._request = lambda *args, **kwargs: int(time.time()) - 180
+        offset = client.sync_time()
+        self.assertLess(offset, -150)
+        self.assertGreater(offset, -210)
 
     def test_post_signs_the_bytes_it_sends_and_names_the_eoa(self):
         secret = base64.urlsafe_b64encode(b"supersecret!!").decode()

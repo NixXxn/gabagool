@@ -332,6 +332,9 @@ class ClobClient(ApiClient):
         self.funder = funder
         self.address = address
         self.api_creds = api_creds
+        # Seconds to add to the local clock. A stamp older than ~2 minutes is
+        # rejected as "Invalid api key" even when the key itself is valid.
+        self.clock_offset = 0
 
     def _build_headers(
         self,
@@ -355,7 +358,7 @@ class ClobClient(ApiClient):
         headers = {}
 
         if self.api_creds and self.api_creds.is_valid():
-            timestamp = str(int(time.time()))
+            timestamp = self._timestamp()
 
             # Build message: timestamp + method + path + body
             message = f"{timestamp}{method}{path}"
@@ -390,6 +393,31 @@ class ClobClient(ApiClient):
 
         return headers
 
+    def _timestamp(self) -> str:
+        """Unix seconds, shifted onto the CLOB clock."""
+        return str(int(time.time()) + int(self.clock_offset))
+
+    def sync_time(self) -> int:
+        """Set clock_offset from GET /time. A slow host clock otherwise 401s every L2 call."""
+        try:
+            raw = self._request("GET", "/time")
+            if isinstance(raw, dict):
+                raw = raw.get("time", raw.get("timestamp", 0))
+            server = int(raw)
+        except Exception as exc:
+            self.logger.warning("CLOB time check failed: %s", exc)
+            return self.clock_offset
+        offset = server - int(time.time())
+        self.clock_offset = offset
+        if abs(offset) >= 30:
+            self.logger.warning(
+                "Local clock is %ss off the CLOB. Requests will use the server time.",
+                offset,
+            )
+        else:
+            self.logger.info("CLOB clock offset %ss", offset)
+        return offset
+
     def derive_api_key(self, signer: "OrderSigner", nonce: int = 0) -> ApiCredentials:
         """
         Derive L2 API credentials using L1 EIP-712 authentication.
@@ -404,7 +432,7 @@ class ClobClient(ApiClient):
         Returns:
             ApiCredentials with api_key, secret, and passphrase
         """
-        timestamp = str(int(time.time()))
+        timestamp = self._timestamp()
 
         # Sign the auth message using EIP-712
         auth_signature = signer.sign_auth_message(timestamp=timestamp, nonce=nonce)
@@ -439,7 +467,7 @@ class ClobClient(ApiClient):
         Returns:
             ApiCredentials with api_key, secret, and passphrase
         """
-        timestamp = str(int(time.time()))
+        timestamp = self._timestamp()
 
         # Sign the auth message using EIP-712
         auth_signature = signer.sign_auth_message(timestamp=timestamp, nonce=nonce)

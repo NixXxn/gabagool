@@ -139,6 +139,7 @@ class TradingBot:
         so this path never calls create.
         """
         try:
+            self.clob.sync_time()
             creds_path = Path(self.config.creds_path)
             cached = None
             if creds_path.exists():
