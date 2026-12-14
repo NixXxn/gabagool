@@ -34,6 +34,8 @@ BIG_CLIP_SHARES = 10.0
 BIG_EDGE = 0.08
 # A move this large over the last 30s marks a value buy as a feed-lag take.
 LAG_MOVE = 0.0015
+# Value buys only open on the favorite. The underdog is the resting hedge.
+FAVORITE_MIN = 0.55
 MIN_ASK = 0.03
 MAX_ASK = 0.97
 SELL_EDGE = 0.03
@@ -132,8 +134,13 @@ def plan_buy(
     late_budget_left: float,
     cfg: AccumulateConfig,
     lag: bool = False,
+    move: Optional[float] = None,
 ) -> Optional[Plan]:
-    """The one buy worth doing now, or None."""
+    """The one buy worth doing now, or None.
+
+    Value/lag opens only on the favorite (fair >= FAVORITE_MIN). Pair buys
+    and the resting hedge still take the underdog.
+    """
     fair = {"YES": fair_up, "NO": 1.0 - fair_up}
 
     def affordable(side: str, price: float, shares: float, budget: float) -> float:
@@ -165,13 +172,23 @@ def plan_buy(
         if shares:
             return Plan("BUY", side, ask, shares, "pair", 1.0 - pair_cost)
 
-    # Value buy: the ask is cheap against the model.
+    # Value buy: only the favorite, and only when its ask is cheap vs the model.
+    # Buying the dog first left windows one-sided on the side most likely to lose;
+    # the resting hedge belongs on the underdog.
     if seconds_left >= cfg.min_time_to_resolution:
         best = None
         for side in ("YES", "NO"):
+            if fair[side] + 1e-9 < FAVORITE_MIN:
+                continue
             ask = asks.get(side, 0.0)
             if not MIN_ASK <= ask <= MAX_ASK:
                 continue
+            # Lag: the spot move must point at this favorite.
+            if lag and move is not None:
+                if side == "YES" and move < LAG_MOVE:
+                    continue
+                if side == "NO" and move > -LAG_MOVE:
+                    continue
             edge = fair[side] - ask - fee_per_share(ask, rate)
             if edge < cfg.value_edge:
                 continue
@@ -186,7 +203,9 @@ def plan_buy(
             if room + 1e-9 < need and mine - theirs > 0:
                 continue
             shares = affordable(side, ask, clip, budget_left)
-            if shares and (best is None or edge > best.edge):
+            # Prefer the stronger favorite, then the larger edge.
+            rank = (fair[side], edge)
+            if shares and (best is None or rank > (fair[best.side], best.edge)):
                 best = Plan("BUY", side, ask, shares, "lag" if lag else "value", edge)
         if best:
             return best
@@ -393,6 +412,7 @@ class Accumulator:
         plan = plan_buy(
             fair_up, asks, depths, holding, rate, left, budget_left, late_left, self.cfg,
             lag=move is not None and abs(move) >= LAG_MOVE,
+            move=move,
         )
         if plan is None:
             return hedged
@@ -417,12 +437,16 @@ class Accumulator:
             if row is not None:
                 await self._drop_hedge(market.id, "kept one-sided")
             return filled
-        if target is not None:
+        # Cancel an existing hedge once the held side has run. Do not use this
+        # to skip the first place: a value buy is often on a side the model
+        # already prices above 85%, and that left every window one-legged.
+        if row is not None and target is not None:
             heavy = _other(target[0])
             if self._heavy_ran(holding, heavy, books.get(heavy) or {}, fair_up):
                 self._hedge_done.add(market.id)
-                if row is not None:
-                    await self._drop_hedge(market.id, f"{heavy} up 50% or fair >= {HEDGE_CANCEL_FAIR:.2f}")
+                await self._drop_hedge(
+                    market.id, f"{heavy} up 50% or fair >= {HEDGE_CANCEL_FAIR:.2f}"
+                )
                 return filled
         if row is not None:
             remaining = float(row["size"]) - float(row["booked"] or 0)
@@ -439,9 +463,10 @@ class Accumulator:
             return filled
         side, price, shares = target
         ask = top_of_book(books.get(side) or {})[2]
+        token = market.yes_token_id if side == "YES" else market.no_token_id
         if 0 < ask <= price:
-            # It would cross the book; the pair buy takes it as a taker instead.
-            return filled
+            # Crossing: take the ask now instead of resting (post-only would reject).
+            return await self._take_hedge(market, side, token, ask, shares, books) or filled
         try:
             size_s, _, _ = lot_amounts(price, shares, "BUY")
         except ValueError:
@@ -449,12 +474,18 @@ class Accumulator:
         size = float(size_s)
         if size + 1e-9 < MIN_SHARES:
             return filled
-        token = market.yes_token_id if side == "YES" else market.no_token_id
+        # Resting maker buys are not "marketable"; the $1 floor does not apply.
+        # Still keep the 5-share lot the CLOB requires.
         placed = await asyncio.to_thread(
             self.s.bot.place_order, token, price, size, "BUY", "GTC", "0", True,
         )
         if not placed:
-            self.logger.info("Hedge limit rejected on %s", market.slug or market.id[:16])
+            error = str(getattr(self.s.bot, "last_order_error", "") or "")
+            self.logger.info(
+                "Hedge limit rejected on %s%s",
+                market.slug or market.id[:16],
+                f": {error[:120]}" if error else "",
+            )
             return filled
         order_id = str(placed.get("orderID") or placed.get("id") or "")
         if not order_id:
@@ -474,6 +505,50 @@ class Accumulator:
             side, size, price, self.cfg.max_combined_cost, market.slug or market.id[:16],
         )
         return filled
+
+    async def _take_hedge(
+        self, market: Any, side: str, token: str, ask: float, shares: float, books: Dict[str, Any]
+    ) -> bool:
+        """FOK the complement when it already clears the pair cap."""
+        need = min_buy_shares(ask)
+        want = max(shares, need)
+        depth = depth_at(books.get(side) or {}, "asks", ask)
+        want = _down(min(want, depth))
+        if want + 1e-9 < need:
+            self.logger.info(
+                "Pair ask $%.2f is under the hedge price but thinner than the $1 lot on %s",
+                ask, market.slug or market.id[:16],
+            )
+            return False
+        try:
+            size_s, units, _ = lot_amounts(ask, want, "BUY")
+        except ValueError:
+            return False
+        size = float(size_s)
+        cost = int(units) / 1_000_000
+        self.logger.info(
+            "Hedge take %s %.2f @ $%.2f | %s",
+            side, size, ask, market.slug or market.id[:16],
+        )
+        result = await asyncio.to_thread(self.s.bot.place_order, token, ask, size, "BUY", "FOK")
+        if not result:
+            return False
+        adder = (
+            self.s.position_tracker.add_yes_position if side == "YES"
+            else self.s.position_tracker.add_no_position
+        )
+        adder(
+            market_id=market.id, shares=size, cost=cost,
+            yes_token_id=market.yes_token_id, no_token_id=market.no_token_id,
+            resolves_at=market.end_date, slug=market.slug or "",
+        )
+        order_id = str(result.get("orderID") or result.get("id") or "")
+        self.s.db.save_trade(market.id, side, size, ask, cost, order_id)
+        position = self.s.position_tracker.get_position(market.id)
+        if position is not None:
+            self.s.db.save_position(position)
+        self._ledger(market, side, token, "BUY", "hedge", ask, size, None, mid_of(books.get(side) or {}))
+        return True
 
     def _heavy_ran(self, holding: Holding, heavy: str, book: Dict[str, Any], fair_up: Optional[float]) -> bool:
         avg = holding.avg(heavy)

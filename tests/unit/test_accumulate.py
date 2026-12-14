@@ -23,11 +23,12 @@ def test_marketable_buys_meet_the_dollar_floor():
     assert min_buy_shares(0.50) == 5.0
     assert min_buy_shares(0.06) == 16.67
     assert min_buy_shares(0.03) == 33.34
-    # 5 @ $0.06 is $0.30; the CLOB wants $1, so the clip grows.
-    plan = plan_buy(0.20, {"YES": 0.06, "NO": 0.90}, DEEP, Holding(), 0.01, 600, 50, 5, CFG)
-    assert plan is not None and plan.shares == 16.67 and plan.shares * plan.price >= 1.0 - 1e-9
+    # Favorite YES cheap at $0.06: 5 shares is $0.30, so the clip grows to $1.
+    plan = plan_buy(0.80, {"YES": 0.06, "NO": 0.90}, DEEP, Holding(), 0.01, 600, 50, 5, CFG)
+    assert plan is not None and plan.side == "YES"
+    assert plan.shares == 16.67 and plan.shares * plan.price >= 1.0 - 1e-9
     # Budget under $1 cannot place the order at all.
-    assert plan_buy(0.20, {"YES": 0.06, "NO": 0.90}, DEEP, Holding(), 0.01, 600, 0.5, 5, CFG) is None
+    assert plan_buy(0.80, {"YES": 0.06, "NO": 0.90}, DEEP, Holding(), 0.01, 600, 0.5, 5, CFG) is None
 
 
 def test_big_edge_buys_a_bigger_clip_and_lag_is_labelled():
@@ -38,6 +39,15 @@ def test_big_edge_buys_a_bigger_clip_and_lag_is_labelled():
 def test_the_falling_side_is_never_bought_for_value():
     # Model says Down is worth 0.20; its ask at 0.30 is no value at all.
     assert plan_buy(0.80, {"YES": 0.81, "NO": 0.30}, DEEP, Holding(), 0.01, 600, 50, 5, CFG) is None
+
+
+def test_value_buys_only_open_on_the_favorite():
+    # Big edge on the dog is ignored; the favorite is bought when cheap.
+    assert plan_buy(0.70, {"YES": 0.71, "NO": 0.20}, DEEP, Holding(), 0.01, 600, 50, 5, CFG) is None
+    plan = plan_buy(0.70, {"YES": 0.60, "NO": 0.20}, DEEP, Holding(), 0.01, 600, 50, 5, CFG)
+    assert plan is not None and plan.side == "YES" and plan.reason == "value"
+    plan = plan_buy(0.30, {"YES": 0.80, "NO": 0.20}, DEEP, Holding(), 0.01, 600, 50, 5, CFG)
+    assert plan is not None and plan.side == "NO"
 
 
 def test_imbalance_cap_stops_more_of_one_side():
@@ -178,10 +188,25 @@ def test_hedge_limit_fills_and_pairs_the_window():
 def test_hedge_is_pulled_when_the_held_side_runs():
     strategy, bot, tracker = _strategy(0.62)
     asyncio.run(strategy.accumulator.step(_market(), True))
+    assert "0xm" in strategy.accumulator.hedges
     strategy.spot_feed.fair = 0.90
     asyncio.run(strategy.accumulator.step(_market(), True))
     assert "0xm" not in strategy.accumulator.hedges
     assert "0xm" in strategy.accumulator._hedge_done
+
+
+def test_value_buy_on_a_strong_favorite_still_rests_the_hedge():
+    # Fair already above the cancel threshold must not skip the first place.
+    strategy, bot, tracker = _strategy(0.90)
+    bot.books = {
+        "yes": {"bids": [{"price": "0.84", "size": "100"}], "asks": [{"price": "0.85", "size": "100"}]},
+        "no": {"bids": [{"price": "0.14", "size": "100"}], "asks": [{"price": "0.16", "size": "100"}]},
+    }
+    assert asyncio.run(strategy.accumulator.step(_market(), True)) is True
+    assert bot.orders[0][:4] == ("yes", 0.85, 5.0, "BUY")
+    assert bot.orders[1][0] == "no" and bot.orders[1][3:] == ("BUY", "GTC")
+    assert strategy.accumulator.hedges["0xm"]["side"] == "NO"
+    assert "0xm" not in strategy.accumulator._hedge_done
 
 
 def test_hedge_target_prices_the_pair_at_the_cap():
