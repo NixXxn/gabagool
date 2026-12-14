@@ -28,8 +28,8 @@ from src.stats_tracker import StatsTracker
 from strategies.gabagool_strategy import (
     FLATTEN_FLOOR, GabagoolStrategy, StrategyConfig, ask_depth, bid_depth,
     winner_ran, side_budget, both_taker_ok, choose_maker, fee_rate_for_slug,
-    gtd_expiration, maker_limit, net_pair_cost, order_is_open, pair_shares,
-    taker_fee_per_share,
+    gtd_expiration, hedge_limit, maker_limit, net_pair_cost, order_is_open,
+    pair_shares, taker_fee_per_share,
 )
 
 
@@ -229,7 +229,7 @@ class TestGabagoolStrategy(unittest.TestCase):
 
 
 class TestHybridEntry(unittest.TestCase):
-    """Leg 1 is a post-only GTD. Leg 2 is a FOK only after that fill."""
+    """Leg 1 is a post-only quote. Leg 2 is a limit that stays until cancel or +50%."""
 
     def test_maker_price_sits_under_the_ask(self):
         self.assertEqual(maker_limit(0.40, 0.46), 0.39)
@@ -247,16 +247,26 @@ class TestHybridEntry(unittest.TestCase):
     def test_rests_the_cheaper_ask(self):
         # YES is cheaper even though its hedge book is only 1 share deep.
         choice = choose_maker(
-            0.40, 0.44, 1, 100, 0.46, 0.46, 0.96, 0.03,
+            0.40, 0.41, 1, 100, 0.46, 0.46, 0.96, 0.03,
             yes_spread=0.01, no_spread=0.08, rate=0.05,
         )
-        self.assertEqual(choice, ("YES", 0.39, 0.44))
+        self.assertEqual(choice, ("YES", 0.39, 0.41))
 
-    def test_one_tick_of_slack_blocks_a_tight_pair(self):
-        # 0.45 and 0.45: the hedge ask becomes 0.46, which is the ceiling.
+    def test_three_cents_of_slack_blocks_a_tight_pair(self):
         self.assertIsNone(choose_maker(
             0.45, 0.45, 100, 100, 0.46, 0.46, 0.96, 0.03, rate=0.01,
         ))
+        self.assertIsNone(choose_maker(
+            0.44, 0.43, 100, 100, 0.46, 0.46, 0.96, 0.03, rate=0.01,
+        ))
+        self.assertEqual(
+            choose_maker(0.44, 0.42, 100, 100, 0.46, 0.46, 0.96, 0.03, rate=0.05),
+            ("YES", 0.43, 0.42),
+        )
+        self.assertEqual(
+            hedge_limit(0.43, "YES", 0.46, 0.46, 0.96, 0.03, 0.05),
+            0.45,
+        )
 
     def test_bid_depth_ignores_bids_under_the_floor(self):
         book = {"bids": [
@@ -290,7 +300,7 @@ class TestHybridEntry(unittest.TestCase):
         asyncio.run(self._rests_then_takes())
 
     async def _rests_then_takes(self):
-        bot = _BookBot(0.44, 0.44)
+        bot = _BookBot(0.44, 0.42)
         root = tempfile.mkdtemp()
         db = TradingDatabase(str(Path(root) / "t.db"))
         stats = StatsTracker(str(Path(root) / "stats.json"))
@@ -335,7 +345,7 @@ class TestHybridEntry(unittest.TestCase):
         self.assertEqual(first["order_type"], "GTD")
         self.assertTrue(first["post_only"])
         self.assertEqual(first["price"], 0.43)
-        self.assertEqual(first["size"], 34.09)
+        self.assertEqual(first["size"], 34.88)
         backstop = end.timestamp() - 120
         self.assertEqual(first["expiration"], str(int(backstop) + 60))
         quote_until = float(db.maker_legs_open()[0]["die_at"])
@@ -345,21 +355,29 @@ class TestHybridEntry(unittest.TestCase):
 
         bot.orders["0xmaker"] = {
             "status": "matched",
-            "size_matched": "34.09",
-            "original_size": "34.09",
+            "size_matched": "34.88",
+            "original_size": "34.88",
         }
         await strategy.scan_opportunities()
 
         self.assertEqual(len(bot.calls), 2)
         second = bot.calls[1]
         self.assertEqual(second["token_id"], "no-token-bbbb")
-        self.assertEqual(second["order_type"], "FOK")
+        self.assertEqual(second["order_type"], "GTC")
         self.assertFalse(second["post_only"])
-        self.assertEqual(second["price"], 0.44)
-        self.assertEqual(second["size"], 34.09)
+        self.assertEqual(second["price"], 0.45)
+        self.assertEqual(second["size"], 34.88)
+        self.assertIsNone(strategy.position_tracker.get_position(market.id))
+        resting = dict(db.maker_legs_open()[0])
+        self.assertTrue(resting["hedge_order_id"])
+
+        hedge = bot.orders[resting["hedge_order_id"]]
+        hedge["status"] = "matched"
+        hedge["size_matched"] = "34.88"
+        await strategy.scan_opportunities()
         position = strategy.position_tracker.get_position(market.id)
-        self.assertEqual(position.yes_shares, 34.09)
-        self.assertEqual(position.no_shares, 34.09)
+        self.assertEqual(position.yes_shares, 34.88)
+        self.assertEqual(position.no_shares, 34.88)
         self.assertEqual(db.maker_legs_open(), [])
         db.close()
 
@@ -367,10 +385,10 @@ class TestHybridEntry(unittest.TestCase):
         asyncio.run(self._thin_exit_bid())
 
     async def _thin_exit_bid(self):
-        bot = _BookBot(0.44, 0.44)
+        bot = _BookBot(0.44, 0.42)
 
         def thin_book(token_id):
-            ask = 0.44
+            ask = 0.44 if str(token_id).startswith("yes") else 0.42
             return {
                 "bids": [{"price": "0.40", "size": "1"}],
                 "asks": [{"price": str(ask), "size": "100"}],
@@ -415,11 +433,11 @@ class TestHybridEntry(unittest.TestCase):
         self.assertEqual(bot.calls, [])
         db.close()
 
-    def test_lone_fill_sells_once_down_to_the_floor(self):
-        asyncio.run(self._lone_fill_sells_once())
+    def test_hedge_stays_until_the_maker_is_up_half(self):
+        asyncio.run(self._hedge_stays_until_up_half())
 
-    async def _lone_fill_sells_once(self):
-        bot = _BookBot(0.70, 0.70)
+    async def _hedge_stays_until_up_half(self):
+        bot = _BookBot(0.50, 0.70)
         root = tempfile.mkdtemp()
         db = TradingDatabase(str(Path(root) / "t.db"))
         stats = StatsTracker(str(Path(root) / "stats.json"))
@@ -450,13 +468,24 @@ class TestHybridEntry(unittest.TestCase):
         }
         row = dict(db.maker_legs_open()[0])
         await strategy._advance_maker_body(row)
+        hedges = [call for call in bot.calls if call["side"] == "BUY"]
+        self.assertEqual(len(hedges), 1)
+        self.assertEqual(hedges[0]["order_type"], "GTC")
+        self.assertEqual(hedges[0]["price"], 0.45)
+        self.assertEqual(hedges[0]["token_id"], "no-token-bbbb")
+        self.assertEqual(db.maker_legs_open()[0]["hedge_order_id"], "0xord1")
         sells = [call for call in bot.calls if call["side"] == "SELL"]
-        self.assertEqual(len(sells), 1)
-        self.assertEqual(sells[0]["order_type"], "FAK")
-        self.assertEqual(sells[0]["price"], 0.25)
-        self.assertEqual(sells[0]["size"], 10.0)
+        self.assertEqual(sells, [])
+
+        await strategy._advance_maker_body(dict(db.maker_legs_open()[0]))
+        self.assertEqual(len([call for call in bot.calls if call["side"] == "BUY"]), 1)
+
+        bot.prices["yes-token-aaaa"] = 0.70
+        await strategy._advance_maker_body(dict(db.maker_legs_open()[0]))
+        self.assertIn("0xord1", bot.cancelled)
         self.assertEqual(db.maker_legs_open(), [])
-        self.assertEqual(stats.trades[-1].notes, "taker missed, maker sold")
+        self.assertEqual([call for call in bot.calls if call["side"] == "SELL"], [])
+        self.assertEqual(stats.trades[-1].notes, "maker up 50%, hedge cancelled")
 
         def under_floor(_token_id):
             return {
@@ -465,22 +494,24 @@ class TestHybridEntry(unittest.TestCase):
             }
 
         bot.get_order_book = under_floor
-        self.assertFalse(await strategy._flatten("yes-token-aaaa", 10))
-        self.assertEqual(len([call for call in bot.calls if call["side"] == "SELL"]), 1)
+        self.assertEqual(await strategy._flatten("yes-token-aaaa", 10), "stop")
+        self.assertEqual(len([call for call in bot.calls if call["side"] == "SELL"]), 0)
 
-        async def discover():
-            return []
-
-        strategy._discover_markets = discover
-        await strategy.scan_opportunities()
-        self.assertEqual(len([call for call in bot.calls if call["side"] == "SELL"]), 1)
+        bot.fail_balance = True
+        bot.get_order_book = lambda _token: {
+            "bids": [{"price": "0.40", "size": "100"}],
+            "asks": [{"price": "0.50", "size": "1"}],
+        }
+        self.assertEqual(await strategy._flatten("yes-token-aaaa", 10), "retry")
+        self.assertEqual(bot.refreshed, ["yes-token-aaaa", "yes-token-aaaa"])
+        self.assertEqual(len([call for call in bot.calls if call["side"] == "SELL"]), 2)
         db.close()
 
     def test_short_window_quotes_gtc_for_ten_seconds(self):
         asyncio.run(self._short_window_quotes())
 
     async def _short_window_quotes(self):
-        bot = _BookBot(0.44, 0.44)
+        bot = _BookBot(0.44, 0.42)
         root = tempfile.mkdtemp()
         db = TradingDatabase(str(Path(root) / "t.db"))
         strategy = GabagoolStrategy(
@@ -583,10 +614,18 @@ class _BookBot:
         self.no_ask = no_ask
         self.calls = []
         self.orders = {}
+        self.cancelled = []
+        self.refreshed = []
+        self.prices = {}
+        self.fail_balance = False
+        self.seq = 0
+        self.last_order_error = ""
         self.heartbeat = False
         self.config = type("Cfg", (), {"dry_run": False})()
 
     def get_price(self, token_id, side="BUY"):
+        if token_id in self.prices:
+            return self.prices[token_id]
         if side == "SELL":
             return 0.30
         return self.yes_ask if token_id.startswith("yes") else self.no_ask
@@ -612,7 +651,11 @@ class _BookBot:
         return self.orders.get(order_id)
 
     def cancel_order(self, order_id):
+        self.cancelled.append(order_id)
         return True
+
+    def refresh_conditional_balance(self, token_id):
+        self.refreshed.append(token_id)
 
     def ensure_order_heartbeat(self):
         self.heartbeat = True
@@ -630,9 +673,27 @@ class _BookBot:
             "expiration": expiration,
             "post_only": post_only,
         })
-        if order_type == "GTD":
-            return {"orderID": "0xmaker", "status": "live"}
-        return {"orderID": "0xtaker", "status": "matched"}
+        if self.fail_balance and side == "SELL":
+            self.last_order_error = "not enough balance / allowance: balance: 0"
+            return None
+        self.last_order_error = ""
+        self.seq += 1
+        if post_only or order_type == "GTD":
+            order_id = "0xmaker"
+            status = "live"
+        elif order_type == "GTC" and side == "BUY":
+            order_id = f"0xord{self.seq}"
+            status = "live"
+        else:
+            order_id = f"0xord{self.seq}"
+            status = "matched"
+        self.orders[order_id] = {
+            "status": status,
+            "size_matched": "0" if status == "live" else str(size),
+            "original_size": str(size),
+            "price": price,
+        }
+        return {"orderID": order_id, "status": status, "price": price, "size": size}
 
 
 if __name__ == "__main__":

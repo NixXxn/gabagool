@@ -3,8 +3,13 @@
 Gabagool Bot - Core Arbitrage Strategy
 
 Purpose:
-    The gabagool arbitrage strategy. Leg 1 rests as a post-only GTD
-    maker. When it fills, leg 2 takes the other side.
+    The gabagool arbitrage strategy. In accumulate mode (strategies/
+    accumulate.py) both sides are bought in small clips against a
+    spot-price fair value and completed pairs are merged into pUSD.
+    In maker mode leg 1 rests as a post-only GTD maker, only when it is
+    under fair value. When it fills, leg 2 rests as a limit until that
+    position is cancelled, the filled side is up 50%, or the model
+    gives it 85%.
 
 Author: AI-Generated
 Created: 2026-01-26
@@ -35,7 +40,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
 
@@ -43,6 +48,7 @@ from src.gamma_client import GammaClient, Market
 from src.nex import discover_markets, enabled
 from src.position_tracker import format_resolve
 from src.signer import lot_amounts
+from strategies.accumulate import AccumulateConfig, Accumulator
 
 # One pair (YES + NO) spends at most this fraction of spendable collateral.
 PAIR_BALANCE_FRACTION = 0.30
@@ -68,6 +74,9 @@ BOTH_TAKER_RAW_MAX = 0.85
 BOTH_TAKER_NET_MAX = 0.90
 # A lone fill is sold once, walking every bid down to this price.
 FLATTEN_FLOOR = 0.25
+# The other ask has to survive this much of a move or the maker is not posted.
+# One tick was not enough: the $0.45 quotes were filled and the hedge was gone.
+HEDGE_SLACK = Decimal("0.03")
 
 
 def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> float:
@@ -284,10 +293,10 @@ def choose_maker(
         limit = maker_limit(ask, ceiling)
         if limit <= 0:
             continue
-        # One tick against the hedge must still clear the cap. The live
-        # fills were all at the ceiling, and the other ask was gone by the
-        # next look.
-        slacked = float((Decimal(str(other)) + TICK).quantize(TICK))
+        # Three cents against the hedge must still clear the cap. A $0.45
+        # maker with the other ask at $0.43 was filled, and one tick later
+        # the hedge no longer fitted.
+        slacked = float((Decimal(str(other)) + HEDGE_SLACK).quantize(TICK))
         yes_price, no_price = (limit, slacked) if side == "YES" else (slacked, limit)
         taker_side = "NO" if side == "YES" else "YES"
         net = net_pair_cost(yes_price, no_price, rate, {taker_side})
@@ -300,6 +309,34 @@ def choose_maker(
         return None
     _ask, _spread, _depth, _rank, side, limit, other = min(candidates)
     return side, limit, other
+
+
+def hedge_limit(
+    maker_price: float,
+    maker_side: str,
+    yes_ceiling: float,
+    no_ceiling: float,
+    max_combined: float,
+    min_margin: float,
+    rate: float,
+) -> float:
+    """Highest complement bid that still clears the cap against a filled maker."""
+    price = (Decimal(str(no_ceiling if maker_side == "YES" else yes_ceiling)) - TICK)
+    price = price.quantize(TICK, rounding=ROUND_DOWN)
+    floor = Decimal(str(MIN_LEG_PRICE))
+    taker_side = "NO" if maker_side == "YES" else "YES"
+    while price >= floor:
+        other = float(price)
+        yes_price, no_price = (
+            (maker_price, other) if maker_side == "YES" else (other, maker_price)
+        )
+        net = net_pair_cost(yes_price, no_price, rate, {taker_side})
+        if pair_prices_ok(
+            yes_price, no_price, yes_ceiling, no_ceiling, max_combined, min_margin, net=net
+        ):
+            return other
+        price -= TICK
+    return 0.0
 
 
 def matched_shares(order: Dict[str, Any]) -> float:
@@ -378,6 +415,23 @@ class StrategyConfig:
     timeframes: List[str] = field(default_factory=lambda: ["15m", "1h"])
     min_time_to_resolution: int = 120
 
+    # "accumulate" buys both sides in clips against fair value; "maker" rests one leg.
+    entry_mode: str = "maker"
+    # Maker mode: skip a quote when no fair value is available.
+    require_fair_value: bool = False
+    value_edge: float = 0.04
+    imbalance_cap: float = 10.0
+    window_budget_fraction: float = 0.10
+    late_favorite: bool = True
+    late_budget_fraction: float = 0.05
+    merge_pairs: bool = True
+
+
+# A maker bid has to sit this far under the side's fair value.
+MAKER_FAIR_EDGE = 0.03
+# The hedge on a filled maker is pulled once the model gives that side this much.
+HEDGE_CANCEL_FAIR = 0.85
+
 
 class GabagoolStrategy:
     """
@@ -398,7 +452,10 @@ class GabagoolStrategy:
         position_tracker: Any,
         risk_manager: Any,
         stats_tracker: Any,
-        db: Any
+        db: Any,
+        spot_feed: Any = None,
+        recorder: Any = None,
+        merger: Any = None,
     ):
         """
         Initialize gabagool strategy.
@@ -434,8 +491,38 @@ class GabagoolStrategy:
                 if frame in ("15m", "1h")
             ] or ["15m", "1h"],
             min_time_to_resolution=config.get("min_time_to_resolution", 120),
+            entry_mode=str(config.get("entry_mode", "maker") or "maker").lower(),
+            require_fair_value=bool(config.get("require_fair_value", False)),
+            value_edge=float(config.get("value_edge", 0.04)),
+            imbalance_cap=float(config.get("imbalance_cap", 10.0)),
+            window_budget_fraction=float(config.get("window_budget_fraction", 0.10)),
+            late_favorite=bool(config.get("late_favorite", True)),
+            late_budget_fraction=float(config.get("late_budget_fraction", 0.05)),
+            merge_pairs=bool(config.get("merge_pairs", True)),
+        )
+        self.spot_feed = spot_feed
+        self.recorder = recorder
+        self.merger = merger if self.config.merge_pairs else None
+        self._markets: Dict[str, Market] = {}
+        self.accumulator = Accumulator(
+            self,
+            AccumulateConfig(
+                max_combined_cost=self.config.max_combined_cost,
+                value_edge=self.config.value_edge,
+                imbalance_cap=self.config.imbalance_cap,
+                min_time_to_resolution=self.config.min_time_to_resolution,
+                late_favorite=self.config.late_favorite,
+            ),
+            self.config.window_budget_fraction,
+            self.config.late_budget_fraction,
         )
 
+        self.logger.info(
+            "Entry mode %s | fair value %s | merge %s",
+            self.config.entry_mode,
+            "on" if spot_feed is not None else "off",
+            "on" if self.merger is not None and not self._dry() else "off",
+        )
         self.logger.info(
             "GabagoolStrategy initialized | %s | windows %s | YES=%.2f NO=%.2f | pair cap %.0f%% of balance",
             ",".join(self.config.assets),
@@ -470,8 +557,11 @@ class GabagoolStrategy:
                 )
 
         markets = await self._discover_markets()
+        for market in markets:
+            self._markets[market.id] = market
         if not markets:
             self.logger.debug("No target markets found")
+            await self._housekeeping()
             return executed
 
         self.logger.debug("Scanning %d markets for arbitrage", len(markets))
@@ -484,6 +574,10 @@ class GabagoolStrategy:
         for market in markets:
             try:
                 if market.id in open_ids:
+                    continue
+                if self.config.entry_mode == "accumulate" and not enabled():
+                    if await self.accumulator.step(market, allow_new):
+                        executed += 1
                     continue
                 adopted = self._adopt_resting(market, open_orders)
                 if adopted is not None:
@@ -525,7 +619,48 @@ class GabagoolStrategy:
                     getattr(market, 'id', 'unknown')[:16], e
                 )
 
+        await self._housekeeping()
         return executed
+
+    async def _housekeeping(self) -> None:
+        """Ledger markouts and pair merges. Neither may stop the scan."""
+        try:
+            await self.accumulator.markouts()
+        except Exception as e:
+            self.logger.debug("Markouts failed: %s", e)
+        try:
+            await self.accumulator.merge_pairs()
+        except Exception as e:
+            self.logger.error("Pair merge failed: %s", e)
+        if len(self._markets) > 200:
+            live = set(self.position_tracker.active_positions)
+            for market_id in list(self._markets)[:100]:
+                if market_id not in live:
+                    self._markets.pop(market_id, None)
+                    self.accumulator.markets.pop(market_id, None)
+
+    @staticmethod
+    def fee_rate(slug: str) -> float:
+        return fee_rate_for_slug(slug)
+
+    def window_in_stats(self, market_id: str) -> bool:
+        trades = getattr(self.stats_tracker, "trades", None) or []
+        return any(getattr(trade, "market_id", None) == market_id for trade in trades)
+
+    def fair_for(self, market_id: str, side: str) -> Optional[float]:
+        """Model probability for YES or NO of a known window. None without a feed."""
+        if self.spot_feed is None:
+            return None
+        market = self._markets.get(market_id)
+        if market is None:
+            return None
+        try:
+            fair_up = self.spot_feed.fair_up(market)
+        except Exception:
+            return None
+        if fair_up is None:
+            return None
+        return fair_up if side == "YES" else 1.0 - fair_up
 
     async def _discover_markets(self) -> List[Market]:
         """
@@ -736,6 +871,11 @@ class GabagoolStrategy:
         yes_ask = best_ask(yes_book) or yes_price
         no_ask = best_ask(no_book) or no_price
         rate = fee_rate_for_slug(market.slug or "")
+        if self.recorder is not None:
+            fair_up = self.fair_for(market.id, "YES")
+            asset = getattr(market, "asset", "")
+            spot = self.spot_feed.price(asset) if self.spot_feed is not None and asset else None
+            self.recorder.record(market, yes_book, no_book, spot, fair_up)
         available = await asyncio.to_thread(self.bot.available_collateral)
         shares = pair_shares(side_budget(available), yes_ask, no_ask)
         if both_taker_ok(
@@ -795,12 +935,12 @@ class GabagoolStrategy:
             self.logger.info("Both FOK missed %s", market_id[:16])
             return ""
         if yes_order:
-            token, price = market.yes_token_id, yes_ask
+            token, side = market.yes_token_id, "YES"
         else:
-            token, price = market.no_token_id, no_ask
+            token, side = market.no_token_id, "NO"
         self.logger.error("One FOK missed %s, selling the filled leg", market_id[:16])
         self._record_failed(market_id, yes_ask, no_ask, yes_cost, no_cost, "one taker leg missed")
-        await self._flatten(token, shares)
+        await self._flatten(token, shares, self.fair_for(market_id, side))
         return ""
 
     async def _rest_maker(
@@ -830,6 +970,16 @@ class GabagoolStrategy:
         if plan is None:
             return False
         side, limit, other = plan
+        fair = self.fair_for(market_id, side)
+        if fair is None and self.config.require_fair_value:
+            self.logger.info("Skipping %s: no fair value", market_id[:16])
+            return False
+        if fair is not None and limit > fair - MAKER_FAIR_EDGE + 1e-9:
+            self.logger.info(
+                "Skipping %s: %s bid $%.2f is not under fair $%.4f by %.2f",
+                market_id[:16], side, limit, fair, MAKER_FAIR_EDGE,
+            )
+            return False
         if side == "YES":
             maker_token, taker_token = market.yes_token_id, market.no_token_id
             taker_book = no_book
@@ -974,12 +1124,23 @@ class GabagoolStrategy:
         return self._net_ok(other, float(row["price"]), {"YES"}, slug)
 
     async def _hedge_fill(self, row: dict, order: Dict[str, Any]) -> bool:
-        """Take the other side for newly filled maker shares. Sell them if that misses."""
+        """Rest the complement as a limit. It stays until the maker is cancelled or up 50%."""
+        await self._book_hedge_fills(row)
         matched = matched_shares(order)
-        hedged = float(row["hedged_shares"] or 0)
+        hedged = float(row.get("hedged_shares") or 0)
         unhedged = matched - hedged
+        if matched >= MIN_ORDER_SHARES - 1e-9 and await self._maker_up_half(row):
+            await self._cancel_hedge(row)
+            if order_is_open(order):
+                await asyncio.to_thread(self.bot.cancel_order, row["order_id"])
+            self._note_kept(row, "maker up 50%, hedge cancelled")
+            self.db.maker_leg_finish(row["market_id"])
+            return False
+        if await self._resting_hedge(row):
+            return False
         if unhedged < MIN_ORDER_SHARES - 1e-9:
             if not order_is_open(order):
+                await self._cancel_hedge(row)
                 if unhedged > 0.01:
                     self.logger.error(
                         "Maker left %.2f unhedged shares, below the sell minimum",
@@ -988,13 +1149,19 @@ class GabagoolStrategy:
                 self.db.maker_leg_finish(row["market_id"])
             return False
 
-        other_ask = await asyncio.to_thread(
-            self.bot.get_price, row["complement_token_id"], "BUY"
+        limit = hedge_limit(
+            float(row["price"]),
+            row["side"],
+            self.config.yes_threshold,
+            self.config.no_threshold,
+            self.config.max_combined_cost,
+            self.config.min_profit_margin,
+            fee_rate_for_slug(row.get("slug") or ""),
         )
-        if other_ask <= 0:
+        if limit <= 0:
             return await self._give_up_fill(row, order, unhedged, hedged)
         try:
-            lot_s, _, _ = lot_amounts(other_ask, unhedged, "BUY")
+            lot_s, _, _ = lot_amounts(limit, unhedged, "BUY")
         except ValueError:
             return False
         lot = float(lot_s)
@@ -1003,52 +1170,128 @@ class GabagoolStrategy:
                 self.db.maker_leg_finish(row["market_id"])
             return False
 
-        book = await asyncio.to_thread(self.bot.get_order_book, row["complement_token_id"])
-        yes_px, no_px = (
-            (float(row["price"]), other_ask)
-            if row["side"] == "YES"
-            else (other_ask, float(row["price"]))
+        other_side = "NO" if row["side"] == "YES" else "YES"
+        self.logger.info(
+            "Hedge limit %s %.2f @ $%.4f until the maker is cancelled or up 50%%",
+            other_side, lot, limit,
         )
-        can_take = (
-            self._net_ok(
-                yes_px, no_px,
-                {"NO"} if row["side"] == "YES" else {"YES"},
-                row.get("slug") or "",
-            )
-            and ask_depth(book, other_ask) >= lot
+        placed = await asyncio.to_thread(
+            self.bot.place_order,
+            row["complement_token_id"],
+            limit,
+            lot,
+            "BUY",
+            "GTC",
         )
-        if can_take:
-            taker = await asyncio.to_thread(
-                self.bot.place_order,
-                row["complement_token_id"],
-                other_ask,
-                lot,
-                "BUY",
-                "FOK",
+        if not placed:
+            self.logger.error("Hedge limit rejected for %s", str(row["market_id"])[:16])
+            return False
+        order_id = str(placed.get("orderID") or placed.get("id") or "")
+        if order_id:
+            self.db.maker_leg_set_hedge(row["market_id"], order_id)
+            row["hedge_order_id"] = order_id
+            row["hedge_booked"] = 0
+        placed.setdefault("price", limit)
+        placed.setdefault("size", lot)
+        await self._book_hedge_fills(row, known=placed)
+        if order_is_open(placed):
+            return False
+        dealt = float(row.get("hedged_shares") or 0)
+        if not order_is_open(order) and matched - dealt < 0.01:
+            self.db.maker_leg_finish(row["market_id"])
+        self.logger.info(
+            "Hedge filled %s %.2f @ $%.4f against maker %s",
+            other_side, lot, limit, str(row["order_id"])[:10],
+        )
+        return dealt > hedged
+
+    async def _book_hedge_fills(self, row: dict, known: Optional[Dict[str, Any]] = None) -> None:
+        """Count shares the resting complement just bought."""
+        order_id = str(row.get("hedge_order_id") or "")
+        if not order_id:
+            return
+        hedge = known
+        if hedge is None:
+            hedge = await asyncio.to_thread(self.bot.get_order, order_id)
+        if not hedge:
+            return
+        matched = matched_shares(hedge)
+        if matched <= 0 and str(hedge.get("status") or "").lower() in {"matched", "filled"}:
+            matched = float(hedge.get("original_size") or hedge.get("size") or 0)
+        booked = float(row.get("hedge_booked") or 0)
+        if matched - booked < 0.01:
+            return
+        price = float(hedge.get("price") or 0)
+        if price <= 0:
+            price = hedge_limit(
+                float(row["price"]),
+                row["side"],
+                self.config.yes_threshold,
+                self.config.no_threshold,
+                self.config.max_combined_cost,
+                self.config.min_profit_margin,
+                fee_rate_for_slug(row.get("slug") or ""),
             )
-            if taker:
-                self._book_hedge(row, lot, other_ask, str(taker.get("orderID") or ""))
-                dealt = hedged + lot
-                self.db.maker_leg_hedged(row["market_id"], dealt)
-                row["hedged_shares"] = dealt
-                if not order_is_open(order) and matched - dealt < 0.01:
-                    self.db.maker_leg_finish(row["market_id"])
-                self.logger.info(
-                    "Taker filled %s %.2f @ $%.4f against maker %s",
-                    "NO" if row["side"] == "YES" else "YES",
-                    lot,
-                    other_ask,
-                    str(row["order_id"])[:10],
-                )
-                return True
-            self.logger.error(
-                "Taker FOK missed %s after the maker filled, selling the maker leg",
-                str(row["market_id"])[:16],
-            )
-        return await self._give_up_fill(row, order, lot, hedged)
+        try:
+            lot_s, _, _ = lot_amounts(price, matched - booked, "BUY")
+        except ValueError:
+            return
+        delta = float(lot_s)
+        if delta < 0.01:
+            return
+        self._book_hedge(row, delta, price, order_id)
+        hedged = float(row.get("hedged_shares") or 0) + delta
+        row["hedged_shares"] = hedged
+        row["hedge_booked"] = matched
+        self.db.maker_leg_hedge_progress(row["market_id"], hedged, matched)
+
+    async def _resting_hedge(self, row: dict) -> Optional[Dict[str, Any]]:
+        """The complement limit, when it is still on the book."""
+        order_id = str(row.get("hedge_order_id") or "")
+        if not order_id:
+            return None
+        hedge = await asyncio.to_thread(self.bot.get_order, order_id)
+        if hedge and order_is_open(hedge):
+            return hedge
+        return None
+
+    async def _maker_up_half(self, row: dict) -> bool:
+        """True when the filled side is up 50% from the maker price."""
+        if float(row.get("hedged_shares") or 0) + 0.01 >= float(row.get("shares") or 0):
+            return False
+        fair = self.fair_for(row["market_id"], row["side"])
+        if fair is not None and fair >= HEDGE_CANCEL_FAIR:
+            self.logger.info("Maker side fair $%.4f, cancelling the hedge", fair)
+            return True
+        current = await asyncio.to_thread(self.bot.get_price, row["token_id"], "BUY")
+        if not winner_ran(float(row["price"]), current):
+            return False
+        self.logger.info(
+            "Maker up %.0f%% ($%.4f -> $%.4f), cancelling the hedge",
+            (current / float(row["price"]) - 1.0) * 100,
+            float(row["price"]),
+            current,
+        )
+        return True
+
+    async def _cancel_hedge(self, row: dict) -> None:
+        order_id = str(row.get("hedge_order_id") or "")
+        if order_id:
+            await asyncio.to_thread(self.bot.cancel_order, order_id)
+
+    def _note_kept(self, row: dict, note: str) -> None:
+        """Remember a one-sided keep so the window is not bought again."""
+        if float(row.get("hedged_shares") or 0) >= 0.01:
+            return
+        price = float(row["price"])
+        shares = float(row.get("shares") or 0)
+        cost = shares * price
+        yes_px, no_px = (price, price) if row["side"] == "YES" else (price, price)
+        self._record_failed(row["market_id"], yes_px, no_px, cost, cost, note)
 
     async def _give_up_fill(self, row: dict, order: Dict[str, Any], lot: float, hedged: float) -> bool:
-        """Cancel whatever is still resting and sell the shares leg 2 did not take."""
+        """No complement price still clears the cap. Sell the fill, and retry while the tokens are unsettled."""
+        await self._cancel_hedge(row)
         if order_is_open(order):
             await asyncio.to_thread(self.bot.cancel_order, row["order_id"])
             fresh = await asyncio.to_thread(self.bot.get_order, row["order_id"])
@@ -1060,18 +1303,23 @@ class GabagoolStrategy:
                         lot = float(lot_s)
                     except ValueError:
                         pass
-        sold = await self._flatten(row["token_id"], lot)
+        outcome = await self._flatten(
+            row["token_id"], lot, self.fair_for(row["market_id"], row["side"])
+        )
+        if outcome == "retry":
+            return False
+        sold = outcome == "sold"
         dealt = hedged + (lot if sold else 0)
         if dealt > hedged:
             self.db.maker_leg_hedged(row["market_id"], dealt)
         if hedged < 0.01:
             maker_price = float(row["price"])
-            other = maker_price
-            yes_px, no_px = (maker_price, other) if row["side"] == "YES" else (other, maker_price)
+            yes_px, no_px = (
+                (maker_price, maker_price) if row["side"] == "YES" else (maker_price, maker_price)
+            )
             cost = lot * maker_price
             note = "taker missed, maker sold" if sold else "taker missed, flatten missed"
             self._record_failed(row["market_id"], yes_px, no_px, cost, cost, note)
-        # One attempt. A missed sell used to be retried every scan while the bid collapsed.
         self.db.maker_leg_finish(row["market_id"])
         return False
 
@@ -1393,30 +1641,50 @@ class GabagoolStrategy:
         )
         self.stats_tracker.update_trade_result(market_id, "failed", 0.0, notes)
 
-    async def _flatten(self, token_id: str, shares: float) -> bool:
-        """Sell a lone fill once, hitting every bid down to FLATTEN_FLOOR."""
+    async def _flatten(self, token_id: str, shares: float, fair: Optional[float] = None) -> str:
+        """Sell a lone fill down to the floor. 'retry' while the token balance is still 0.
+
+        With a fair value the floor is a cent over it: a bid under what the
+        side is worth is a reason to hold, not to sell.
+        """
         if shares < MIN_ORDER_SHARES:
             self.logger.error("Lone fill %.2f shares is below the sell minimum", shares)
-            return False
+            return "stop"
+        floor = FLATTEN_FLOOR
+        if fair is not None:
+            floor = max(
+                FLATTEN_FLOOR,
+                float(Decimal(str(round(fair + 0.01, 6))).quantize(TICK, rounding=ROUND_UP)),
+            )
         book = await asyncio.to_thread(self.bot.get_order_book, token_id)
         bid = best_bid(book)
-        if bid + 1e-9 < FLATTEN_FLOOR:
+        if bid + 1e-9 < floor:
             self.logger.error(
                 "Bid $%.4f is under the $%.2f floor, leaving %s",
-                bid, FLATTEN_FLOOR, token_id[:16],
+                bid, floor, token_id[:16],
             )
-            return False
+            return "stop"
         self.logger.info(
             "Flattening lone fill: SELL %.2f down to $%.2f (best bid $%.4f)",
-            shares, FLATTEN_FLOOR, bid,
+            shares, floor, bid,
         )
-        sold = await asyncio.to_thread(
-            self.bot.place_order, token_id, FLATTEN_FLOOR, shares, "SELL", "FAK"
-        )
-        if not sold:
-            self.logger.error("Flatten FAK missed for %s", token_id[:16])
-            return False
-        return True
+        for attempt in (1, 2):
+            sold = await asyncio.to_thread(
+                self.bot.place_order, token_id, floor, shares, "SELL", "FAK"
+            )
+            if sold:
+                return "sold"
+            error = str(getattr(self.bot, "last_order_error", "") or "").lower()
+            if "balance" not in error and "allowance" not in error:
+                self.logger.error("Flatten FAK missed for %s", token_id[:16])
+                return "stop"
+            refresh = getattr(self.bot, "refresh_conditional_balance", None)
+            if refresh:
+                await asyncio.to_thread(refresh, token_id)
+            self.logger.error("Flatten waiting for token balance on %s", token_id[:16])
+            if attempt == 2:
+                return "retry"
+        return "stop"
 
     def get_status(self) -> Dict[str, Any]:
         """Get strategy status summary."""

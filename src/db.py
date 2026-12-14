@@ -33,6 +33,7 @@ Notes:
 
 import sqlite3
 import logging
+import time
 from datetime import datetime
 from typing import List, Tuple, Optional, Any
 from pathlib import Path
@@ -178,6 +179,31 @@ class TradingDatabase:
 
         self._ensure_column("positions", "resolves_at", "TIMESTAMP")
         self._ensure_column("positions", "slug", "TEXT")
+        self._ensure_column("maker_legs", "hedge_order_id", "TEXT")
+        self._ensure_column("maker_legs", "hedge_booked", "REAL DEFAULT 0")
+        self._ensure_column("positions", "realized", "REAL DEFAULT 0")
+
+        # Every fill with the fair value at that moment and the mid after it.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                market_id TEXT NOT NULL,
+                slug TEXT DEFAULT '',
+                timeframe TEXT DEFAULT '',
+                side TEXT NOT NULL,
+                token_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                reason TEXT DEFAULT '',
+                price REAL NOT NULL,
+                shares REAL NOT NULL,
+                fair REAL,
+                mid REAL,
+                mid_10 REAL,
+                mid_60 REAL,
+                mid_300 REAL
+            )
+        """)
         self.conn.commit()
         self.logger.debug("Database tables created/verified")
 
@@ -203,8 +229,8 @@ class TradingDatabase:
                     yes_shares, yes_avg_cost, yes_total_cost,
                     no_shares, no_avg_cost, no_total_cost,
                     opened_at, resolves_at, slug, resolved, profit, holding_time_limit,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_at, realized
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 position.market_id,
                 position.yes_token_id,
@@ -221,7 +247,8 @@ class TradingDatabase:
                 1 if position.resolved else 0,
                 getattr(position, 'profit', 0),
                 position.holding_time_limit,
-                datetime.now()
+                datetime.now(),
+                getattr(position, "realized", 0.0) or 0.0,
             ))
             self.conn.commit()
             return True
@@ -519,6 +546,82 @@ class TradingDatabase:
         self.conn.execute(
             "UPDATE maker_legs SET hedged_shares = ? WHERE market_id = ?",
             (hedged_shares, market_id),
+        )
+        self.conn.commit()
+
+    def ledger_add(
+        self,
+        market_id: str,
+        slug: str,
+        timeframe: str,
+        side: str,
+        token_id: str,
+        action: str,
+        reason: str,
+        price: float,
+        shares: float,
+        fair: Optional[float],
+        mid: Optional[float],
+        ts: Optional[float] = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO ledger (
+                ts, market_id, slug, timeframe, side, token_id, action, reason,
+                price, shares, fair, mid
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                time.time() if ts is None else ts, market_id, slug, timeframe, side,
+                token_id, action, reason, price, shares, fair, mid,
+            ),
+        )
+        self.conn.commit()
+
+    def ledger_due_markouts(self, now: float, limit: int = 6) -> list:
+        """Rows whose 10s, 60s or 300s mid is due and still empty. Older than 15 minutes are skipped."""
+        return self.conn.execute(
+            """
+            SELECT * FROM ledger
+            WHERE ts > ? AND (
+                (mid_10 IS NULL AND ts + 10 <= ?)
+                OR (mid_60 IS NULL AND ts + 60 <= ?)
+                OR (mid_300 IS NULL AND ts + 300 <= ?)
+            )
+            ORDER BY ts LIMIT ?
+            """,
+            (now - 900, now, now, now, limit),
+        ).fetchall()
+
+    def ledger_set_markout(self, row_id: int, column: str, mid: float) -> None:
+        if column not in ("mid_10", "mid_60", "mid_300"):
+            raise ValueError(column)
+        self.conn.execute(f"UPDATE ledger SET {column} = ? WHERE id = ?", (mid, row_id))
+        self.conn.commit()
+
+    def maker_leg_set_hedge(self, market_id: str, order_id: str) -> None:
+        """The resting complement bid. Replacing it starts its fill count over."""
+        self.conn.execute(
+            """
+            UPDATE maker_legs
+            SET hedge_order_id = ?, hedge_booked = 0
+            WHERE market_id = ?
+            """,
+            (order_id, market_id),
+        )
+        self.conn.commit()
+
+    def maker_leg_hedge_progress(
+        self, market_id: str, hedged_shares: float, hedge_booked: float
+    ) -> None:
+        """Paired shares, and how much of the current hedge order is already booked."""
+        self.conn.execute(
+            """
+            UPDATE maker_legs
+            SET hedged_shares = ?, hedge_booked = ?
+            WHERE market_id = ?
+            """,
+            (hedged_shares, hedge_booked, market_id),
         )
         self.conn.commit()
 

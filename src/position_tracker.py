@@ -81,6 +81,8 @@ class ArbitragePosition:
     slug: str = ""
     resolved: bool = False
     profit: float = 0.0
+    # Cash already taken out of the window: merged pairs and partial sells.
+    realized: float = 0.0
 
     holding_time_limit: int = 1800  # 30 minutes in seconds
 
@@ -117,7 +119,29 @@ class ArbitragePosition:
     def profit_at(self, yes_settle: float, no_settle: float) -> float:
         """Payout minus cost once each side has a settlement price."""
         payout = self.yes_shares * yes_settle + self.no_shares * no_settle
-        return payout - self.total_exposure
+        return payout - self.total_exposure + self.realized
+
+    def take_out(self, side: str, shares: float, proceeds: float) -> float:
+        """Remove shares at their average cost. Returns the profit on them."""
+        if side == "YES":
+            shares = min(shares, self.yes_shares)
+            cost = shares * self.yes_avg_cost
+            self.yes_shares -= shares
+            self.yes_total_cost = max(0.0, self.yes_total_cost - cost)
+            if self.yes_shares <= 1e-9:
+                self.yes_shares = 0.0
+                self.yes_total_cost = 0.0
+        else:
+            shares = min(shares, self.no_shares)
+            cost = shares * self.no_avg_cost
+            self.no_shares -= shares
+            self.no_total_cost = max(0.0, self.no_total_cost - cost)
+            if self.no_shares <= 1e-9:
+                self.no_shares = 0.0
+                self.no_total_cost = 0.0
+        gain = proceeds - cost
+        self.realized += gain
+        return gain
 
     @property
     def is_expired(self) -> bool:

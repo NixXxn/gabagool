@@ -34,7 +34,7 @@ gabagool:
   # $100 capital settings (starter)
   # -------------------------------------------------------------------------
   max_position_per_market: 50.0
-  max_total_exposure: 100.0
+  max_total_exposure: 60.0
   max_concurrent_arbitrages: 3
   max_unpaired_exposure: 10.0
 
@@ -77,6 +77,22 @@ gabagool:
     - 15m
     - 1h
   market_duration_minutes: 15
+
+  # Entry. accumulate buys both sides in 5-share clips only when the ask is
+  # value_edge under the spot-price fair value, tops up the lighter side
+  # while the pair stays under max_combined_cost, and caps one-sidedness at
+  # imbalance_cap shares. "maker" is the old rest-one-leg path.
+  entry_mode: accumulate
+  spot_feed: true
+  require_fair_value: true
+  value_edge: 0.04
+  imbalance_cap: 10
+  window_budget_fraction: 0.10
+  late_favorite: true
+  late_budget_fraction: 0.05
+  # Needs POLY_RELAYER_API_KEY or the POLY_BUILDER_* keys; otherwise pairs settle.
+  merge_pairs: true
+  record_books: true
 
 # =============================================================================
 # PATHS - PRODUCTION

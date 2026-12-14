@@ -63,6 +63,9 @@ from src.risk_manager import RiskManager, RiskConfig
 from src.stats_tracker import StatsTracker
 from src.db import TradingDatabase
 from src.payout import PayoutService
+from src.spot_feed import SpotFeed
+from src.book_recorder import BookRecorder
+from src.merger import PairMerger
 
 # Strategy
 from strategies.gabagool_strategy import GabagoolStrategy
@@ -308,6 +311,7 @@ class GabagoolBot:
             self._restore_positions()
 
             # 7. Strategy
+            g = self.config.gabagool
             strategy_config = {
                 "yes_threshold": self.config.gabagool.yes_buy_threshold,
                 "no_threshold": self.config.gabagool.no_buy_threshold,
@@ -320,14 +324,32 @@ class GabagoolBot:
                 "assets": self.config.gabagool.target_assets,
                 "timeframes": self.config.gabagool.market_timeframes,
                 "min_time_to_resolution": self.config.gabagool.min_time_to_resolution,
+                "entry_mode": g.entry_mode,
+                "require_fair_value": g.require_fair_value,
+                "value_edge": g.value_edge,
+                "imbalance_cap": g.imbalance_cap,
+                "window_budget_fraction": g.window_budget_fraction,
+                "late_favorite": g.late_favorite,
+                "late_budget_fraction": g.late_budget_fraction,
+                "merge_pairs": g.merge_pairs,
             }
+            spot_feed = None
+            if g.spot_feed:
+                spot_feed = SpotFeed(g.target_assets)
+                spot_feed.start()
+            recorder = None
+            if g.record_books:
+                recorder = BookRecorder(str(PROJECT_ROOT / self.config.data_dir))
             self.strategy = GabagoolStrategy(
                 bot=self.bot,
                 config=strategy_config,
                 position_tracker=self.position_tracker,
                 risk_manager=self.risk_manager,
                 stats_tracker=self.stats_tracker,
-                db=self.db
+                db=self.db,
+                spot_feed=spot_feed,
+                recorder=recorder,
+                merger=PairMerger(self.bot, dry_run=self.dry_run) if g.merge_pairs else None,
             )
             self.logger.info("  [OK] GabagoolStrategy")
 
@@ -363,6 +385,7 @@ class GabagoolBot:
                     resolves_at=_parse_dt(row["resolves_at"]) if "resolves_at" in row.keys() else None,
                     slug=(row["slug"] or "") if "slug" in row.keys() else "",
                     holding_time_limit=row["holding_time_limit"] or 1800,
+                    realized=(row["realized"] or 0.0) if "realized" in row.keys() else 0.0,
                 )
                 self.position_tracker.active_positions[pos.market_id] = pos
                 restored += 1

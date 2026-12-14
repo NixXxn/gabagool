@@ -72,6 +72,17 @@ gabagool:
     - 1h
   market_duration_minutes: 15
 
+  entry_mode: accumulate            # or "maker"
+  spot_feed: true
+  require_fair_value: true
+  value_edge: 0.04                  # ask + fee at least this far under fair value
+  imbalance_cap: 10                 # max unpaired shares per window
+  window_budget_fraction: 0.10
+  late_favorite: true
+  late_budget_fraction: 0.05
+  merge_pairs: true
+  record_books: true
+
 # =============================================================================
 # PATHS
 # =============================================================================

@@ -665,6 +665,24 @@ class ClobClient(ApiClient):
             return result.get("data", [])
         return result if isinstance(result, list) else []
 
+    def refresh_conditional_balance(self, token_id: str) -> Dict[str, Any]:
+        """Pull the deposit wallet's outcome-token balance into the CLOB cache.
+
+        A fill is spendable on chain before this cache shows it. Selling in
+        that gap returns balance 0.
+        """
+        headers = self._build_headers("GET", "/balance-allowance/update")
+        return self._request(
+            "GET",
+            "/balance-allowance/update",
+            headers=headers,
+            params={
+                "asset_type": "CONDITIONAL",
+                "token_id": token_id,
+                "signature_type": self.signature_type,
+            },
+        )
+
     def get_collateral_balance(self, refresh: bool = False) -> Dict[str, Any]:
         """pUSD the deposit wallet can spend. Query string stays out of the HMAC."""
         endpoint = "/balance-allowance/update" if refresh else "/balance-allowance"

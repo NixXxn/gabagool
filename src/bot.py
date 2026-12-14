@@ -111,6 +111,7 @@ class TradingBot:
         """
         self.config = config
         self.logger = logging.getLogger("TradingBot")
+        self.last_order_error = ""
 
         # Initialize components
         self.signer = OrderSigner(config.private_key, chain_id=config.chain_id)
@@ -267,14 +268,25 @@ class TradingBot:
                 result.get("orderID", "unknown")
             )
 
+            self.last_order_error = ""
             return result
 
         except ApiError as e:
+            self.last_order_error = str(e)
             self.logger.error("Order failed: %s", e)
             return None
         except Exception as e:
             self.logger.error("Unexpected error placing order: %s", e)
             return None
+
+    def refresh_conditional_balance(self, token_id: str) -> None:
+        """Ask the CLOB to re-read outcome tokens before a sell."""
+        if self.config.dry_run or not token_id:
+            return
+        try:
+            self.clob.refresh_conditional_balance(token_id)
+        except ApiError as e:
+            self.logger.warning("Conditional balance refresh failed: %s", e)
 
     def cancel_order(self, order_id: str) -> bool:
         """

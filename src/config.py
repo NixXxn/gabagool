@@ -160,6 +160,18 @@ class GabagoolConfig:
     market_timeframes: List[str] = field(default_factory=lambda: ["15m", "1h"])
     market_duration_minutes: int = 15
 
+    # Entry: "accumulate" (both sides in clips against fair value) or "maker".
+    entry_mode: str = "accumulate"
+    spot_feed: bool = True
+    require_fair_value: bool = True
+    value_edge: float = 0.04
+    imbalance_cap: float = 10.0
+    window_budget_fraction: float = 0.10
+    late_favorite: bool = True
+    late_budget_fraction: float = 0.05
+    merge_pairs: bool = True
+    record_books: bool = True
+
 
 @dataclass
 class Config:
@@ -268,6 +280,16 @@ class Config:
                 target_assets=g.get("target_assets", config.gabagool.target_assets),
                 market_timeframes=g.get("market_timeframes", config.gabagool.market_timeframes),
                 market_duration_minutes=g.get("market_duration_minutes", config.gabagool.market_duration_minutes),
+                entry_mode=g.get("entry_mode", config.gabagool.entry_mode),
+                spot_feed=g.get("spot_feed", config.gabagool.spot_feed),
+                require_fair_value=g.get("require_fair_value", config.gabagool.require_fair_value),
+                value_edge=g.get("value_edge", config.gabagool.value_edge),
+                imbalance_cap=g.get("imbalance_cap", config.gabagool.imbalance_cap),
+                window_budget_fraction=g.get("window_budget_fraction", config.gabagool.window_budget_fraction),
+                late_favorite=g.get("late_favorite", config.gabagool.late_favorite),
+                late_budget_fraction=g.get("late_budget_fraction", config.gabagool.late_budget_fraction),
+                merge_pairs=g.get("merge_pairs", config.gabagool.merge_pairs),
+                record_books=g.get("record_books", config.gabagool.record_books),
             )
 
         # Paths

@@ -75,6 +75,14 @@ class Market:
     resolved: bool
     volume: float = 0.0
     category: str = ""
+    condition_id: str = ""
+    start_date: Optional[datetime] = None
+    price_to_beat: float = 0.0
+    twap_lookback: int = 60
+    asset: str = ""
+    timeframe: str = ""
+    version: str = ""
+    neg_risk: bool = False
 
 
 class GammaClient(ThreadLocalSessionMixin):
@@ -317,6 +325,30 @@ class GammaClient(ThreadLocalSessionMixin):
         yes_token_id = token_ids.get("up") or token_ids.get("yes", "")
         no_token_id = token_ids.get("down") or token_ids.get("no", "")
 
+        start_date = None
+        start_str = data.get("eventStartTime")
+        if start_str:
+            try:
+                start_date = datetime.fromisoformat(str(start_str).replace("Z", "+00:00"))
+            except (ValueError, TypeError):
+                pass
+        price_to_beat = 0.0
+        events = data.get("events") or []
+        if events and isinstance(events[0], dict):
+            meta = events[0].get("eventMetadata") or {}
+            if isinstance(meta, dict):
+                try:
+                    price_to_beat = float(meta.get("priceToBeat") or 0)
+                except (TypeError, ValueError):
+                    price_to_beat = 0.0
+        crypto = data.get("cryptoMarketConfig") or {}
+        if not isinstance(crypto, dict):
+            crypto = {}
+        slug = data.get("slug", "") or ""
+        parts = slug.split("-")
+        asset = str(crypto.get("asset") or (parts[0] if parts else "")).upper()
+        timeframe = str(crypto.get("duration") or (parts[2] if len(parts) > 2 else ""))
+
         return Market(
             id=data.get("id", data.get("slug", "")),
             slug=data.get("slug", ""),
@@ -329,7 +361,15 @@ class GammaClient(ThreadLocalSessionMixin):
             closed=data.get("closed", False),
             resolved=data.get("resolved", False),
             volume=float(data.get("volume", 0) or 0),
-            category=data.get("category", "")
+            category=data.get("category", ""),
+            condition_id=str(data.get("conditionId") or ""),
+            start_date=start_date,
+            price_to_beat=price_to_beat,
+            twap_lookback=int(crypto.get("twapLookbackSeconds") or 60),
+            asset=asset,
+            timeframe=timeframe,
+            version=str(data.get("version") or ""),
+            neg_risk=bool(data.get("negRisk")),
         )
 
     def get_all_active_markets(
