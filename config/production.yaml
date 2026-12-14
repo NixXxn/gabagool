@@ -85,7 +85,7 @@ gabagool:
   entry_mode: accumulate
   spot_feed: true
   require_fair_value: true
-  value_edge: 0.04
+  value_edge: 0.06
   imbalance_cap: 10
   window_budget_fraction: 0.10
   late_favorite: true

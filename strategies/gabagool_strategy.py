@@ -1102,7 +1102,17 @@ class GabagoolStrategy:
 
         order = await asyncio.to_thread(self.bot.get_order, row["order_id"])
         if not order:
-            self.logger.warning("Maker order %s not readable", str(row["order_id"])[:10])
+            resolves_at = float(row.get("resolves_at") or 0)
+            stale = time.time() > max(resolves_at, float(row["die_at"]) + 600)
+            if stale:
+                self.logger.info(
+                    "Dropping maker %s: order gone and the window is over",
+                    str(row["order_id"])[:10],
+                )
+                await self._cancel_hedge(row)
+                self.db.maker_leg_finish(row["market_id"])
+            else:
+                self.logger.warning("Maker order %s not readable", str(row["order_id"])[:10])
             return False
         if order_is_open(order) and (
             time.time() >= float(row["die_at"]) or not await self._maker_still_edge(row)

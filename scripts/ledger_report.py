@@ -59,7 +59,7 @@ def main() -> int:
         def markout(column: str) -> str:
             moves = [
                 sign * (r[column] - r["price"]) for r in items
-                if r[column] is not None and r["price"] > 0
+                if r[column] is not None and r[column] >= 0 and r["price"] > 0
             ]
             return f"{sum(moves) / len(moves):+.3f}" if moves else "   -"
 

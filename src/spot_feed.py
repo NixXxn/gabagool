@@ -27,6 +27,8 @@ HISTORY_SECONDS = 7200
 STALE_SECONDS = 10.0
 # Crypto moves have fatter tails than the normal curve; the book prices that in.
 SIGMA_CUSHION = 1.25
+# Feed opening average vs Chainlink price to beat. More than this is a wrong window or a broken feed.
+MAX_BASIS = 0.003
 
 
 class SpotFeed:
@@ -49,6 +51,7 @@ class SpotFeed:
         self._stop = threading.Event()
         self.source = ""
         self._failures = 0
+        self._openings: Dict[Tuple[str, int], float] = {}
 
     def seed(self, minutes: int = 120) -> None:
         """Load the last two hours of 1-minute closes, so volatility is known right after a restart."""
@@ -208,12 +211,52 @@ class SpotFeed:
     def average(self, asset: str, t_from: float, t_to: float) -> Optional[float]:
         return average_between(self.samples(asset), t_from, t_to)
 
+    def opening_average(self, asset: str, start_ts: float, lookback: float) -> Optional[float]:
+        """This feed's own average over the opening TWAP window.
+
+        Binance quotes USDT, which trades 4-7 bp over the Chainlink USD
+        price to beat. Comparing Binance spot with the price to beat read
+        every window as already up. Both ends have to come from the same
+        feed. Live samples first, then Binance 1s candles.
+        """
+        live = self.average(asset, start_ts - lookback, start_ts)
+        if live is not None:
+            return live
+        key = (asset, int(start_ts))
+        if key in self._openings:
+            return self._openings[key]
+        if self.source == "hyperliquid":
+            return None
+        value = None
+        try:
+            response = self.session.get(
+                BINANCE_KLINES_URL,
+                params={
+                    "symbol": f"{asset}USDT",
+                    "interval": "1s",
+                    "startTime": int((start_ts - lookback) * 1000),
+                    "endTime": int(start_ts * 1000),
+                    "limit": int(lookback) + 1,
+                },
+                timeout=5,
+            )
+            if response.status_code == 200:
+                closes = [float(row[4]) for row in response.json()]
+                if len(closes) >= max(3, int(lookback * 0.5)):
+                    value = sum(closes) / len(closes)
+        except (requests.RequestException, ValueError, TypeError, IndexError):
+            return None
+        if value is not None:
+            if len(self._openings) > 500:
+                self._openings.clear()
+            self._openings[key] = value
+        return value
+
     def fair_up(self, market, now: Optional[float] = None) -> Optional[float]:
         """P(Up) for a Gamma market, or None without a fresh price and a start price.
 
-        The start is this feed's own average over the opening TWAP window
-        when the bot was running then, so a constant gap between this feed
-        and Chainlink cancels out. Otherwise the market's price to beat.
+        Spot and start come from the same feed (see opening_average). The
+        price to beat is only a sanity check on that start.
         """
         now = time.time() if now is None else now
         asset = (getattr(market, "asset", "") or "").upper()
@@ -228,13 +271,13 @@ class SpotFeed:
         end_ts = end.timestamp()
         left = end_ts - now
         start = getattr(market, "start_date", None)
-        start_price = None
-        if start is not None:
-            start_ts = start.timestamp()
-            start_price = self.average(asset, start_ts - lookback, start_ts)
-        if start_price is None:
-            start_price = float(getattr(market, "price_to_beat", 0) or 0)
-        if start_price <= 0:
+        if start is None or start.timestamp() > now:
+            return None
+        start_price = self.opening_average(asset, start.timestamp(), lookback)
+        if start_price is None or start_price <= 0:
+            return None
+        beat = float(getattr(market, "price_to_beat", 0) or 0)
+        if beat > 0 and abs(math.log(start_price / beat)) > MAX_BASIS:
             return None
         observed = None
         if left < lookback:

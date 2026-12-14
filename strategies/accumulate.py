@@ -459,10 +459,19 @@ class Accumulator:
             return
         now = time.time()
         for row in [dict(item) for item in due(now)]:
-            book = await asyncio.to_thread(self.s.bot.get_order_book, row["token_id"])
-            mid = mid_of(book or {})
+            market = self.markets.get(row["market_id"])
+            end = getattr(market, "end_date", None) if market is not None else None
+            closed = end is not None and now >= end.timestamp() - 5
+            mid = None
+            if not closed:
+                book = await asyncio.to_thread(self.s.bot.get_order_book, row["token_id"]) or {}
+                mid = mid_of(book)
+                closed = not book.get("bids") and not book.get("asks")
             if mid is None:
-                continue
+                # A closed book never gets a mid again; -1 marks the markout as unavailable.
+                if not closed:
+                    continue
+                mid = -1.0
             age = now - float(row["ts"])
             for column, seconds in (("mid_10", 10), ("mid_60", 60), ("mid_300", 300)):
                 if row.get(column) is None and age >= seconds:

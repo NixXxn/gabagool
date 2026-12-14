@@ -55,8 +55,43 @@ def test_feed_fair_value_uses_its_own_opening_average():
         start_date=datetime.fromtimestamp(start, timezone.utc),
         end_date=datetime.fromtimestamp(start + 900, timezone.utc),
         twap_lookback=60,
-        price_to_beat=99_999.0,
+        price_to_beat=49_990.0,
     )
     fair = feed.fair_up(market, now=start + 296)
     assert fair is not None and fair > 0.6
     assert feed.fair_up(SimpleNamespace(asset="ETH", end_date=market.end_date), now=start + 296) is None
+    market.price_to_beat = 99_999.0
+    assert feed.fair_up(market, now=start + 296) is None
+
+
+class _Klines:
+    def __init__(self, closes):
+        self.closes = closes
+        self.calls = 0
+
+    def get(self, url, params=None, timeout=None):
+        self.calls += 1
+        rows = [[0, 0, 0, 0, str(c), 0, 0] for c in self.closes]
+        return SimpleNamespace(status_code=200, json=lambda: rows)
+
+
+def test_usdt_premium_over_the_price_to_beat_is_not_an_up_move():
+    # Binance sits 5 bp over Chainlink. Spot equal to the Binance open is a coin flip.
+    session = _Klines([50_025.0] * 61)
+    feed = SpotFeed(["BTC"], session=session)
+    start = 2_000_000.0
+    for i in range(-3600, 120, 5):
+        wiggle = 1.0 + 0.0002 * (1 if (i // 5) % 2 else -1)
+        feed.record("BTC", start + i if i >= 0 else start + i - 120, 50_025.0 * wiggle)
+    feed.record("BTC", start + 120, 50_025.0)
+    market = SimpleNamespace(
+        asset="BTC",
+        start_date=datetime.fromtimestamp(start, timezone.utc),
+        end_date=datetime.fromtimestamp(start + 3600, timezone.utc),
+        twap_lookback=60,
+        price_to_beat=50_000.0,
+    )
+    fair = feed.fair_up(market, now=start + 121)
+    assert abs(fair - 0.5) < 0.01
+    feed.fair_up(market, now=start + 122)
+    assert session.calls == 1
