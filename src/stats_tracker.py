@@ -152,23 +152,25 @@ class StatsTracker:
         Returns:
             True if trade found and updated
         """
-        # Find most recent pending trade for this market
-        for trade in reversed(self.trades):
-            if trade.market_id == market_id and trade.result == "pending":
-                trade.result = result
-                trade.actual_profit = actual_profit
-                if notes:
-                    trade.notes = notes
-                self.save_stats()
+        matched = [trade for trade in self.trades if trade.market_id == market_id]
+        if not matched:
+            self.logger.warning("No trade found for %s", market_id[:16])
+            return False
 
-                self.logger.info(
-                    "Trade settled: %s | Result: %s | Profit: $%.4f",
-                    market_id[:16], result, actual_profit
-                )
-                return True
-
-        self.logger.warning("No pending trade found for %s", market_id[:16])
-        return False
+        # Every entry for this window settles. Profit stays on the latest row
+        # so a market bought ten times is not counted ten times.
+        for trade in matched:
+            trade.result = result
+            trade.actual_profit = 0.0
+            if notes:
+                trade.notes = notes
+        matched[-1].actual_profit = actual_profit
+        self.save_stats()
+        self.logger.info(
+            "Trade settled: %s | %d row(s) | Result: %s | Profit: $%.4f",
+            market_id[:16], len(matched), result, actual_profit,
+        )
+        return True
 
     def get_performance_summary(self) -> Dict[str, Any]:
         """

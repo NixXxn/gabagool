@@ -48,6 +48,8 @@ PAIR_BALANCE_FRACTION = 0.30
 MIN_ORDER_SHARES = 5.0
 # Asks under this are leftover dust. Live history filled one side of those books and never the other.
 MIN_LEG_PRICE = 0.30
+# A combined ask under this is a broken book, not a crypto up/down spread.
+MIN_COMBINED_COST = 0.75
 # A lone filled leg this far above its buy price cancels the resting opposite order.
 WINNER_GAIN = 0.50
 
@@ -355,6 +357,8 @@ class GabagoolStrategy:
 
         # Combined cost must leave profit margin
         combined_cost = yes_price + no_price
+        if combined_cost < MIN_COMBINED_COST:
+            return False
         if combined_cost >= self.config.max_combined_cost:
             return False
 
@@ -393,8 +397,8 @@ class GabagoolStrategy:
             True if arbitrage executed successfully
         """
         market_id = market.id
-        if market_id in self.position_tracker.active_positions:
-            self.logger.info("Skipping %s: position already open", market_id[:16])
+        if self._window_already_taken(market_id):
+            self.logger.info("Skipping %s: already traded this window", market_id[:16])
             return False
 
         available = await asyncio.to_thread(self.bot.available_collateral)
@@ -477,6 +481,7 @@ class GabagoolStrategy:
                 yes_order, no_order = results
                 if not yes_order or not no_order:
                     self.logger.error("NEX batch failed")
+                    self._record_failed(market_id, yes_price, no_price, yes_cost, no_cost, "batch missed a leg")
                     return False
                 self.logger.info(
                     "NEX batch accepted off-chain; shares unsellable until CONFIRMED"
@@ -507,6 +512,7 @@ class GabagoolStrategy:
                         "NO FOK missed %s after YES filled, selling the YES leg",
                         market_id[:16],
                     )
+                    self._record_failed(market_id, yes_price, no_price, yes_cost, no_cost, "NO leg missed")
                     await self._flatten(market.yes_token_id, yes_shares)
                     return False
                 self.logger.info("NO order placed: %s", no_order.get("orderID", ""))
@@ -566,6 +572,33 @@ class GabagoolStrategy:
         except Exception as e:
             self.logger.error("Arbitrage execution failed: %s", e)
             return False
+
+    def _window_already_taken(self, market_id: str) -> bool:
+        """One entry per market window. Restarts still see the stats file."""
+        if market_id in self.position_tracker.active_positions:
+            return True
+        trades = getattr(self.stats_tracker, "trades", None) or []
+        return any(getattr(trade, "market_id", None) == market_id for trade in trades)
+
+    def _record_failed(
+        self,
+        market_id: str,
+        yes_price: float,
+        no_price: float,
+        yes_cost: float,
+        no_cost: float,
+        notes: str,
+    ) -> None:
+        """A pair that did not complete is a failed trade, not a missing row."""
+        self.stats_tracker.record_trade(
+            market_id=market_id,
+            yes_price=yes_price,
+            no_price=no_price,
+            profit_margin=1.0 - (yes_price + no_price),
+            trade_size=(yes_cost + no_cost) / 2,
+            notes=notes,
+        )
+        self.stats_tracker.update_trade_result(market_id, "failed", 0.0, notes)
 
     async def _flatten(self, token_id: str, shares: float) -> None:
         """Sell a leg that filled while its pair did not."""

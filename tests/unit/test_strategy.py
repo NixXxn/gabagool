@@ -149,6 +149,15 @@ class TestGabagoolStrategy(unittest.TestCase):
     def test_rejects_dust_and_thin_asks(self):
         self.assertFalse(self.strategy._is_opportunity(0.09, 0.09))
         self.assertFalse(self.strategy._is_opportunity(0.45, 0.11))
+        self.assertFalse(self.strategy._is_opportunity(0.35, 0.35))
+        self.assertTrue(self.strategy._is_opportunity(0.40, 0.40))
+
+    def test_one_entry_per_window(self):
+        self.assertFalse(self.strategy._window_already_taken("7773066"))
+        self.strategy.stats_tracker.trades = [
+            type("Row", (), {"market_id": "7773066"})()
+        ]
+        self.assertTrue(self.strategy._window_already_taken("7773066"))
         self.assertEqual(
             ask_depth({"asks": [{"price": "0.40", "size": "3"}, {"price": "0.45", "size": "8"}]}, 0.40),
             3.0,
