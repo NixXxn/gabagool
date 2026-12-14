@@ -134,45 +134,64 @@ class TradingBot:
         """
         Connect to Polymarket and authenticate.
 
-        Attempts to load cached API credentials, or derives new ones.
-
-        Returns:
-            True if connection successful
+        A cached key is used only after the CLOB accepts it. A rejected cache
+        is replaced by deriving the existing key. Creating a key rotates it,
+        so this path never calls create.
         """
         try:
-            # Try to load cached credentials
             creds_path = Path(self.config.creds_path)
+            cached = None
             if creds_path.exists():
-                self.logger.info("Loading cached API credentials...")
-                creds = ApiCredentials.load(str(creds_path))
-                if creds.is_valid():
-                    self.clob.set_api_creds(creds)
-                    self._connected = True
+                cached = ApiCredentials.load(str(creds_path))
+                if cached.is_valid() and self._accept_creds(cached):
                     self.logger.info("Connected using cached credentials")
                     return True
+                self.logger.warning(
+                    "Cached API key was rejected for signer %s. Deriving the current key.",
+                    self.signer.address[:10],
+                )
 
-            # Derive new credentials
-            self.logger.info("Deriving new API credentials...")
-            creds = self.clob.create_or_derive_api_key(self.signer)
-
-            if creds.is_valid():
-                self.clob.set_api_creds(creds)
-
-                # Cache credentials
-                creds_path.parent.mkdir(parents=True, exist_ok=True)
-                creds.save(str(creds_path))
-                self.logger.info("Credentials cached to %s", creds_path)
-
-                self._connected = True
-                self.logger.info("Connected successfully")
-                return True
-
-            self.logger.error("Failed to derive valid credentials")
-            return False
+            self.logger.info("Deriving API credentials for signer %s", self.signer.address[:10])
+            creds = self.clob.derive_api_key(self.signer)
+            if not creds.is_valid():
+                self.logger.error("Derive returned no API key")
+                return False
+            if cached and cached.is_valid() and creds.api_key == cached.api_key:
+                self.logger.error(
+                    "Derived key was rejected for signer %s. "
+                    "POLY_PRIVATE_KEY is not the owner of that API key.",
+                    self.signer.address[:10],
+                )
+                return False
+            if not self._accept_creds(creds):
+                self.logger.error(
+                    "Derived API key was rejected for signer %s",
+                    self.signer.address[:10],
+                )
+                return False
+            creds_path.parent.mkdir(parents=True, exist_ok=True)
+            creds.save(str(creds_path))
+            self.logger.info("Credentials cached to %s", creds_path)
+            self.logger.info("Connected successfully")
+            return True
 
         except Exception as e:
             self.logger.error("Connection failed: %s", e)
             return False
+
+    def _accept_creds(self, creds: ApiCredentials) -> bool:
+        """Install creds and confirm the CLOB recognizes the API key."""
+        self.clob.set_api_creds(creds)
+        try:
+            self.clob.get_open_orders()
+        except ApiError as exc:
+            text = str(exc)
+            if "401" in text or "Unauthorized" in text or "Invalid api key" in text:
+                self._connected = False
+                return False
+            self.logger.warning("API key check did not get a clear rejection: %s", exc)
+        self._connected = True
+        return True
 
     @property
     def is_connected(self) -> bool:
