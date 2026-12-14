@@ -1,4 +1,5 @@
 import time
+from types import SimpleNamespace
 
 from eth_account import Account
 from eth_utils import keccak
@@ -6,8 +7,9 @@ from eth_utils import keccak
 from src.db import TradingDatabase
 from src.gamma_client import GammaClient
 from src.merger import (
-    CONDITIONAL_TOKENS, CTF_ADAPTER, POSITION_MANAGER, ROUTER,
-    approval_calldata, condition_bytes31, merge_call, share_units, sign_wallet_batch,
+    CONDITIONAL_TOKENS, CTF_ADAPTER, POSITION_MANAGER, ROUTER, PairMerger,
+    RelayerQuotaError, approval_calldata, condition_bytes31, merge_call,
+    share_units, sign_wallet_batch,
 )
 
 CONDITION = "0x" + "ab" * 31 + "00"
@@ -46,6 +48,20 @@ def test_approval_and_batch_signature():
     calls = [{"target": POSITION_MANAGER, "value": "0", "data": data}]
     sig = sign_wallet_batch(wallet, 137, "0x" + "11" * 20, 3, int(time.time()) + 60, calls)
     assert sig.startswith("0x") and len(sig) == 132
+
+
+def test_quota_pauses_merging_until_reset():
+    merger = PairMerger(SimpleNamespace(), dry_run=False)
+    merger._warned = True  # skip the missing-keys log path in ready()
+    # Force ready() True without env keys by stubbing it.
+    merger.ready = lambda: True  # type: ignore
+    assert merger.available() is True
+    merger.note_quota(time.time() + 60, "0 units remaining")
+    assert merger.available() is False
+    merger._quota_until = time.time() - 1
+    assert merger.available() is True
+    err = RelayerQuotaError("429", time.time() + 100)
+    assert err.reset_at > time.time()
 
 
 def test_ledger_markouts(tmp_path):

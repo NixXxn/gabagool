@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from decimal import Decimal, ROUND_DOWN
 from typing import Any, Dict, List, Optional
@@ -45,6 +46,15 @@ MIN_MERGE_SHARES = 5.0
 
 CONFIRMED = {"STATE_CONFIRMED", "CONFIRMED"}
 FAILED = {"STATE_FAILED", "STATE_INVALID", "FAILED", "INVALID"}
+_RESETS_IN = re.compile(r"resets in (\d+)\s*seconds?", re.I)
+
+
+class RelayerQuotaError(RuntimeError):
+    """Builder/relayer daily quota is empty. Wait until `reset_at`."""
+
+    def __init__(self, message: str, reset_at: float):
+        super().__init__(message)
+        self.reset_at = reset_at
 
 _BATCH_TYPES = {
     "Call": [
@@ -148,6 +158,8 @@ class PairMerger:
         self.logger = logging.getLogger("merger")
         self.pending: Dict[str, Dict[str, Any]] = {}
         self._warned = False
+        self._quota_until = 0.0
+        self._quota_logged = False
 
     def ready(self) -> bool:
         if self.dry_run:
@@ -165,6 +177,34 @@ class PairMerger:
             )
             self._warned = True
         return ok
+
+    def available(self) -> bool:
+        """False while dry-run, unconfigured, or the relayer quota is empty."""
+        if not self.ready():
+            return False
+        if time.time() < self._quota_until:
+            if not self._quota_logged:
+                wait = int(self._quota_until - time.time())
+                self.logger.warning(
+                    "Pair merging paused: relayer quota empty, retry in ~%ds "
+                    "(pairs still settle at resolution)",
+                    wait,
+                )
+                self._quota_logged = True
+            return False
+        self._quota_logged = False
+        return True
+
+    def note_quota(self, reset_at: float, detail: str = "") -> None:
+        self._quota_until = max(self._quota_until, reset_at)
+        self._quota_logged = False
+        wait = max(0, int(self._quota_until - time.time()))
+        self.logger.warning(
+            "Relayer quota exceeded; merging paused for ~%ds%s",
+            wait,
+            f" ({detail})" if detail else "",
+        )
+        self._quota_logged = True
 
     def held_shares(self, condition_id: str, token_ids: List[str]) -> Dict[str, float]:
         """Outcome-token balances of the deposit wallet from the data API."""
@@ -282,6 +322,14 @@ class PairMerger:
             method, RELAYER_URL + path, headers=headers, params=params,
             data=body if method != "GET" else None, timeout=20,
         )
+        if response.status_code == 429:
+            text = response.text[:300]
+            match = _RESETS_IN.search(text)
+            wait = int(match.group(1)) if match else 3600
+            reset_at = time.time() + wait + 30
+            raise RelayerQuotaError(
+                f"relayer {method} {path} 429: {text}", reset_at
+            )
         if response.status_code >= 400:
             raise RuntimeError(f"relayer {method} {path} {response.status_code}: {response.text[:200]}")
         return response.json() if response.content else {}

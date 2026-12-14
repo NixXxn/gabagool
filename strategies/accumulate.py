@@ -784,11 +784,14 @@ class Accumulator:
                     self.s.db.ledger_set_markout(row["id"], column, mid)
 
     async def merge_pairs(self) -> None:
-        """Turn completed pairs into pUSD. One relayer step per window per call."""
+        """Turn completed pairs into pUSD. At most one new submit per scan."""
+        from src.merger import RelayerQuotaError
+
         merger = self.s.merger
-        if merger is None or not merger.ready():
+        if merger is None or not merger.available():
             return
         now = time.time()
+        submitted = False
         for market_id, market in list(self.markets.items()):
             if now - self._merge_checked.get(market_id, 0.0) < MERGE_EVERY:
                 continue
@@ -802,6 +805,8 @@ class Accumulator:
                     state = await asyncio.to_thread(merger.poll, market_id)
                     if state == "confirmed":
                         self._book_merge(market, position, float(entry["shares"]))
+                    continue
+                if submitted or not merger.available():
                     continue
                 end = market.end_date
                 if end is None or not market.condition_id:
@@ -824,6 +829,10 @@ class Accumulator:
                     merger.submit, market_id, market.condition_id,
                     market.version, market.neg_risk, pairs,
                 )
+                submitted = True
+            except RelayerQuotaError as exc:
+                merger.note_quota(exc.reset_at)
+                return
             except Exception as exc:
                 self.logger.error("Merge step failed on %s: %s", market_id[:16], exc)
 
