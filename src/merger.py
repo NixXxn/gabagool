@@ -169,20 +169,19 @@ class PairMerger:
     def held_shares(self, condition_id: str, token_ids: List[str]) -> Dict[str, float]:
         """Outcome-token balances of the deposit wallet from the data API."""
         response = requests.get(
-            f"{DATA_API_URL}/positions",
-            params={
-                "user": self.bot.config.safe_address,
-                "market": condition_id,
-                "sizeThreshold": 0,
-            },
+            f"{DATA_API_URL}/v2/positions",
+            params={"user": self.bot.config.safe_address, "condition": condition_id},
             timeout=10,
         )
         response.raise_for_status()
         sizes = {token: 0.0 for token in token_ids}
-        for row in response.json() or []:
-            asset = str(row.get("asset") or "")
-            if asset in sizes:
-                sizes[asset] = float(row.get("size") or 0)
+        payload = response.json() or {}
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        for row in rows or []:
+            token = str(row.get("token_id") or row.get("asset") or "")
+            if token in sizes:
+                size = row.get("current_size", row.get("size"))
+                sizes[token] = float(size or 0)
         return sizes
 
     def submit(self, market_id: str, condition_id: str, version: str, neg_risk: bool, shares: float) -> Optional[str]:
