@@ -72,6 +72,7 @@ class BotConfig:
     signature_type: int = 3
     dry_run: bool = False
     creds_path: str = "data/api_creds.json"
+    paper_balance: float = 300.0
 
 
 class TradingBot:
@@ -362,6 +363,8 @@ class TradingBot:
         Returns:
             List of open order dicts
         """
+        if self.config.dry_run:
+            return []
         try:
             return self.clob.get_open_orders(market=market)
         except ApiError as e:
@@ -370,6 +373,8 @@ class TradingBot:
 
     def available_collateral(self) -> float:
         """Spendable pUSD, after collateral locked in resting buys."""
+        if self.config.dry_run:
+            return max(0.0, float(self.config.paper_balance))
         try:
             self.clob.get_collateral_balance(refresh=True)
         except ApiError as e:
@@ -401,6 +406,8 @@ class TradingBot:
         Returns:
             List of trade dicts
         """
+        if self.config.dry_run:
+            return []
         try:
             return self.clob.get_trades(token_id=token_id, limit=limit)
         except ApiError as e:
@@ -578,6 +585,7 @@ def create_bot_from_config(config: "Config") -> TradingBot:
         signature_type=config.clob.signature_type,
         dry_run=config.dry_run,
         creds_path=str(Path(config.data_dir) / "api_creds.json"),
+        paper_balance=float(config.gabagool.max_total_exposure or 300.0),
     )
 
     bot = TradingBot(bot_config)

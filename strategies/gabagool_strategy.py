@@ -531,6 +531,8 @@ class GabagoolStrategy:
 
     async def _cancel_loser_if_winner_ran(self, markets: List[Market]) -> None:
         """Cancel the resting leg when only the other side filled and ran up 50%."""
+        if self._dry():
+            return
         complement = {}
         for market in markets:
             yes_token = getattr(market, "yes_token_id", "") or ""

@@ -20,6 +20,24 @@ class ConnectRefreshTest(unittest.TestCase):
         bot.clob.sync_time = lambda: 0
         return bot
 
+    def test_dry_run_does_not_ask_the_clob_for_the_account(self):
+        bot = TradingBot(BotConfig(
+            private_key=_KEY,
+            safe_address=_KEY,
+            dry_run=True,
+            paper_balance=300,
+        ))
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("dry run called the CLOB")
+
+        bot.clob.get_open_orders = refuse
+        bot.clob.get_trades = refuse
+        bot.clob.get_collateral_balance = refuse
+        self.assertEqual(bot.get_open_orders(), [])
+        self.assertEqual(bot.get_trades(), [])
+        self.assertEqual(bot.available_collateral(), 300)
+
     def test_rejected_cache_is_replaced_by_derive(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "api_creds.json"
