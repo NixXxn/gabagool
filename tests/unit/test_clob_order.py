@@ -118,6 +118,62 @@ class DepositWalletOrderTest(unittest.TestCase):
         self.assertFalse(payload["postOnly"])
         self.assertNotIn(" ", body)
 
+    def test_gtd_expiration_stays_out_of_the_signature(self):
+        signed = self.signer.sign_order_dict(
+            token_id="12345", price=0.4, size=5, side="BUY", maker=_WALLET,
+            expiration="1893456000",
+        )
+        order = signed["order"]
+        self.assertEqual(order["expiration"], "1893456000")
+        raw = bytes.fromhex(order["signature"][2:])
+        digest = self._digest(order, raw)
+        recovered = Account._recover_hash(digest, signature=raw[:65])
+        self.assertEqual(recovered, self.eoa)
+
+    def test_post_only_is_a_body_flag(self):
+        secret = base64.urlsafe_b64encode(b"supersecret!!").decode()
+        client = ClobClient(address=self.eoa, funder=_WALLET, signature_type=POLY_1271)
+        client.set_api_creds(ApiCredentials("api-key-id", secret, "pass"))
+        captured = {}
+
+        def fake_request(method, endpoint, data=None, headers=None, params=None,
+                         retry_count=None, raw_body=None):
+            captured["body"] = json.loads(raw_body.decode())
+            return {"orderID": "0x1", "status": "live"}
+
+        client._request = fake_request
+        signed = self.signer.sign_order_dict(
+            token_id="12345", price=0.4, size=5, side="BUY", maker=_WALLET,
+        )
+        client.post_order(signed, order_type="GTD", post_only=True)
+        self.assertTrue(captured["body"]["postOnly"])
+        self.assertEqual(captured["body"]["orderType"], "GTD")
+
+    def test_heartbeat_retries_the_id_from_a_mismatch(self):
+        from src.client import ApiError
+        secret = base64.urlsafe_b64encode(b"supersecret!!").decode()
+        client = ClobClient(address=self.eoa, funder=_WALLET, signature_type=POLY_1271)
+        client.set_api_creds(ApiCredentials("api-key-id", secret, "pass"))
+        bodies = []
+        seen = {}
+
+        def fake_request(method, endpoint, data=None, headers=None, params=None,
+                         retry_count=None, raw_body=None):
+            seen["endpoint"] = endpoint
+            body = json.loads(raw_body.decode())
+            bodies.append(body)
+            if len(bodies) == 1:
+                raise ApiError(
+                    '400 {"error_msg": "Invalid Heartbeat ID", "heartbeat_id": "abc"}'
+                )
+            return {"heartbeat_id": "def"}
+
+        client._request = fake_request
+        self.assertEqual(client.send_heartbeat(""), "def")
+        self.assertEqual(bodies[0]["heartbeat_id"], "")
+        self.assertEqual(bodies[1]["heartbeat_id"], "abc")
+        self.assertEqual(seen["endpoint"], "/v1/heartbeats")
+
     def _digest(self, order, raw):
         """Rebuild the TypedDataSign digest from the wire order and its wrapper."""
         from eth_abi import encode as abi_encode

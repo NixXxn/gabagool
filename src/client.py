@@ -65,6 +65,21 @@ class ApiError(Exception):
     pass
 
 
+def heartbeat_id_from_error(message: str) -> Optional[str]:
+    """The heartbeat id a 400 body tells us to retry with. None if it isn't there."""
+    start = message.find("{")
+    if start < 0:
+        return None
+    try:
+        payload = json.loads(message[start:])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or "heartbeat_id" not in payload:
+        return None
+    value = payload.get("heartbeat_id")
+    return "" if value is None else str(value)
+
+
 class AuthenticationError(ApiError):
     """Raised when authentication fails."""
     pass
@@ -651,7 +666,8 @@ class ClobClient(ApiClient):
     def post_order(
         self,
         signed_order: Dict[str, Any],
-        order_type: str = "GTC"
+        order_type: str = "GTC",
+        post_only: bool = False,
     ) -> Dict[str, Any]:
         """
         Submit a signed order.
@@ -679,9 +695,27 @@ class ClobClient(ApiClient):
             "owner": self.api_creds.api_key,
             "orderType": order_type,
             "deferExec": False,
-            "postOnly": False,
+            "postOnly": bool(post_only),
         }
         return self._auth_request("POST", "/order", body)
+
+    def send_heartbeat(self, heartbeat_id: str = "") -> str:
+        """One order heartbeat. The caller sends the next one about 5 seconds later.
+
+        The first accepted call arms cancel-on-silence for every open order on
+        this API key. A 400 carries the id the server expects; retry that once.
+        """
+        def once(current: str) -> Dict[str, Any]:
+            return self._auth_request("POST", "/v1/heartbeats", {"heartbeat_id": current})
+
+        try:
+            result = once(heartbeat_id)
+        except ApiError as exc:
+            expected = heartbeat_id_from_error(str(exc))
+            if expected is None or expected == heartbeat_id:
+                raise
+            result = once(expected)
+        return str(result.get("heartbeat_id") or "")
 
     def cancel_order(self, order_id: str) -> Dict[str, Any]:
         """

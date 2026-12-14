@@ -159,6 +159,23 @@ class TradingDatabase:
             ON payouts(status)
         """)
 
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS maker_legs (
+                market_id TEXT PRIMARY KEY,
+                order_id TEXT,
+                side TEXT NOT NULL,
+                token_id TEXT NOT NULL,
+                complement_token_id TEXT NOT NULL,
+                price REAL NOT NULL,
+                shares REAL NOT NULL,
+                hedged_shares REAL DEFAULT 0,
+                die_at REAL NOT NULL,
+                resolves_at REAL DEFAULT 0,
+                slug TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open'
+            )
+        """)
+
         self._ensure_column("positions", "resolves_at", "TIMESTAMP")
         self._ensure_column("positions", "slug", "TEXT")
         self.conn.commit()
@@ -443,6 +460,56 @@ class TradingDatabase:
             WHERE id = ?
             """,
             (status, tx_hash, row_id),
+        )
+        self.conn.commit()
+
+    def maker_legs_open(self) -> list:
+        """Makers that still need a hedge or a cancel."""
+        return self.conn.execute(
+            "SELECT * FROM maker_legs WHERE status = 'open'"
+        ).fetchall()
+
+    def maker_leg_save(
+        self,
+        market_id: str,
+        order_id: str,
+        side: str,
+        token_id: str,
+        complement_token_id: str,
+        price: float,
+        shares: float,
+        die_at: float,
+        resolves_at: float,
+        slug: str,
+    ) -> None:
+        """Remember a resting maker so a restart still hedges the fill."""
+        self.conn.execute(
+            """
+            INSERT INTO maker_legs (
+                market_id, order_id, side, token_id, complement_token_id,
+                price, shares, hedged_shares, die_at, resolves_at, slug, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'open')
+            """,
+            (
+                market_id, order_id, side, token_id, complement_token_id,
+                price, shares, die_at, resolves_at, slug,
+            ),
+        )
+        self.conn.commit()
+
+    def maker_leg_hedged(self, market_id: str, hedged_shares: float) -> None:
+        """Shares of this maker that are already paired or sold."""
+        self.conn.execute(
+            "UPDATE maker_legs SET hedged_shares = ? WHERE market_id = ?",
+            (hedged_shares, market_id),
+        )
+        self.conn.commit()
+
+    def maker_leg_finish(self, market_id: str) -> None:
+        """The maker is filled, cancelled, or expired. Do not quote it again here."""
+        self.conn.execute(
+            "UPDATE maker_legs SET status = 'done' WHERE market_id = ?",
+            (market_id,),
         )
         self.conn.commit()
 

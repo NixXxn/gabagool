@@ -40,6 +40,8 @@ Notes:
 """
 
 import logging
+import threading
+import time
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
 from pathlib import Path
@@ -121,6 +123,7 @@ class TradingBot:
         self.gamma = GammaClient(host=config.gamma_api_url)
 
         self._connected = False
+        self._heartbeat_thread: Optional[threading.Thread] = None
         self.logger.info(
             "TradingBot initialized (dry_run=%s, address=%s...)",
             config.dry_run,
@@ -186,7 +189,9 @@ class TradingBot:
         price: float,
         size: float,
         side: str = "BUY",
-        order_type: str = "GTC"
+        order_type: str = "GTC",
+        expiration: str = "0",
+        post_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         Place an order on Polymarket.
@@ -196,7 +201,9 @@ class TradingBot:
             price: Order price (0-1)
             size: Number of shares
             side: 'BUY' or 'SELL'
-            order_type: 'GTC' (Good Till Cancelled), 'FOK' (Fill Or Kill)
+            order_type: 'GTC', 'GTD', or 'FOK'
+            expiration: Unix seconds as a string. Required for GTD, "0" otherwise.
+            post_only: Rest as maker. The CLOB rejects the order if it would cross.
 
         Returns:
             Order response dict with order_id and status, or None if failed
@@ -208,6 +215,8 @@ class TradingBot:
                 "DRY RUN: Would place %s order: %s @ $%.3f x %.2f",
                 side, token_id[:16], price, size
             )
+            if order_type == "GTD":
+                self.logger.info("DRY RUN: GTD expires at %s post_only=%s", expiration, post_only)
             return {
                 "orderID": "dry_run_" + token_id[:8],
                 "status": "SIMULATED",
@@ -225,10 +234,11 @@ class TradingBot:
                 side=side,
                 maker=self.config.safe_address,
                 signature_type=self.clob.signature_type,
+                expiration=expiration,
             )
 
             # Submit to CLOB
-            result = self.clob.post_order(signed, order_type=order_type)
+            result = self.clob.post_order(signed, order_type=order_type, post_only=post_only)
 
             self.logger.info(
                 "Order placed: %s %s @ $%.3f x %.2f -> %s",
@@ -290,6 +300,37 @@ class TradingBot:
     # =========================================================================
     # Query Operations
     # =========================================================================
+
+    def ensure_order_heartbeat(self) -> None:
+        """Keep resting orders alive. The first beat arms cancel-on-silence for this key."""
+        if self.config.dry_run or self._heartbeat_thread is not None:
+            return
+        self._heartbeat_thread = threading.Thread(
+            target=self._order_heartbeat_loop,
+            name="order-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+        self.logger.info("Order heartbeat started")
+
+    def _order_heartbeat_loop(self) -> None:
+        heartbeat_id = ""
+        while True:
+            try:
+                heartbeat_id = self.clob.send_heartbeat(heartbeat_id)
+            except Exception as exc:
+                self.logger.warning("Order heartbeat failed: %s", exc)
+            time.sleep(5)
+
+    def get_order(self, order_id: str) -> Optional[Dict[str, Any]]:
+        """One order, including a filled or cancelled one. None when the read fails."""
+        if self.config.dry_run:
+            return {"status": "live", "size_matched": "0"}
+        try:
+            return self.clob.get_order(order_id)
+        except ApiError as e:
+            self.logger.error("Failed to get order %s: %s", order_id[:10], e)
+            return None
 
     def get_open_orders(self, market: Optional[str] = None) -> List[Dict[str, Any]]:
         """

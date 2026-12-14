@@ -3,9 +3,8 @@
 Gabagool Bot - Core Arbitrage Strategy
 
 Purpose:
-    The gabagool arbitrage strategy - buy YES and NO when both
-    are temporarily cheap. If combined cost < $1.00, profit is
-    guaranteed regardless of outcome.
+    The gabagool arbitrage strategy. Leg 1 rests as a post-only GTD
+    maker. When it fills, leg 2 takes the other side.
 
 Author: AI-Generated
 Created: 2026-01-26
@@ -34,8 +33,10 @@ Notes:
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional
+from decimal import Decimal, ROUND_DOWN
+from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
 
 from src.gamma_client import GammaClient, Market
@@ -52,6 +53,19 @@ MIN_LEG_PRICE = 0.30
 MIN_COMBINED_COST = 0.75
 # A lone filled leg this far above its buy price cancels the resting opposite order.
 WINNER_GAIN = 0.50
+TICK = Decimal("0.01")
+# A GTD stops matching one minute before the timestamp on the order.
+GTD_SECURITY_SECONDS = 60
+# The CLOB rejects an expiration that is under three minutes away.
+GTD_MIN_AHEAD_SECONDS = 180
+# Cancel an unfilled maker and quote again. The scan is 5s, so this lands in 10–15s.
+QUOTE_SECONDS = 10
+# fee = shares * rate * price * (1 - price). Makers pay nothing.
+BTC_SHORT_FEE_RATE = 0.05
+CRYPTO_FEE_RATE = 0.01
+# Both legs as taker only when the book is this far under a dollar, fees included.
+BOTH_TAKER_RAW_MAX = 0.85
+BOTH_TAKER_NET_MAX = 0.90
 
 
 def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> float:
@@ -81,6 +95,226 @@ def winner_ran(entry: float, current: float, gain: float = WINNER_GAIN) -> bool:
     if entry <= 0 or current <= 0:
         return False
     return current >= entry * (1.0 + gain)
+
+
+def _levels(book: Dict[str, Any], name: str) -> List[float]:
+    prices = []
+    for level in book.get(name) or []:
+        price = float(level.get("price") if isinstance(level, dict) else level[0])
+        if price > 0:
+            prices.append(price)
+    return prices
+
+
+def best_ask(book: Dict[str, Any]) -> float:
+    """Lowest ask on a book. 0 when the book has no asks."""
+    prices = _levels(book, "asks")
+    return min(prices) if prices else 0.0
+
+
+def best_bid(book: Dict[str, Any]) -> float:
+    """Highest bid on a book. 0 when the book has no bids."""
+    prices = _levels(book, "bids")
+    return max(prices) if prices else 0.0
+
+
+def book_spread(book: Dict[str, Any]) -> float:
+    """Ask minus bid. 0 when either side of the book is empty."""
+    ask = best_ask(book)
+    bid = best_bid(book)
+    if ask <= 0 or bid <= 0 or ask <= bid:
+        return 0.0
+    return ask - bid
+
+
+def fee_rate_for_slug(slug: str) -> float:
+    """BTC 5m and 15m pay 0.05. Every other crypto book pays 0.01."""
+    parts = (slug or "").lower().split("-")
+    asset = parts[0] if parts else ""
+    timeframe = ""
+    if "updown" in parts:
+        index = parts.index("updown")
+        if index + 1 < len(parts):
+            timeframe = parts[index + 1]
+    if asset == "btc" and timeframe in ("5m", "15m"):
+        return BTC_SHORT_FEE_RATE
+    return CRYPTO_FEE_RATE
+
+
+def taker_fee_per_share(price: float, rate: float) -> float:
+    """USDC fee for one share bought as a taker. A maker share is zero."""
+    if rate <= 0 or not 0 < price < 1:
+        return 0.0
+    return rate * price * (1.0 - price)
+
+
+def net_pair_cost(yes_price: float, no_price: float, rate: float, taker_sides: set) -> float:
+    """What one YES share plus one NO share costs after the taker fees on `taker_sides`."""
+    cost = yes_price + no_price
+    if "YES" in taker_sides:
+        cost += taker_fee_per_share(yes_price, rate)
+    if "NO" in taker_sides:
+        cost += taker_fee_per_share(no_price, rate)
+    return cost
+
+
+def maker_limit(ask: float, ceiling: float, floor: float = MIN_LEG_PRICE) -> float:
+    """One tick under the ask and under the ceiling, so a buy rests as maker."""
+    if ask <= 0 or ceiling <= 0:
+        return 0.0
+    cap = min(Decimal(str(ask)) - TICK, Decimal(str(ceiling)) - TICK)
+    cap = cap.quantize(TICK, rounding=ROUND_DOWN)
+    if cap < Decimal(str(floor)):
+        return 0.0
+    return float(cap)
+
+
+def gtd_expiration(now: float, die_at: float) -> int:
+    """Unix seconds for a GTD that stops being live at `die_at`.
+
+    The book expires the order a minute early, and it rejects a timestamp
+    that is less than three minutes ahead. Returns 0 when no legal timestamp
+    can die at `die_at`.
+    """
+    if die_at <= now:
+        return 0
+    wire = int(die_at) + GTD_SECURITY_SECONDS
+    if wire < int(now) + GTD_MIN_AHEAD_SECONDS:
+        return 0
+    return wire
+
+
+def pair_shares(budget: float, maker_price: float, taker_price: float) -> float:
+    """Equal shares that fit in the dollar budget on both legs."""
+    if budget <= 0 or maker_price <= 0 or taker_price <= 0:
+        return 0.0
+    raw = min(budget / maker_price, budget / taker_price)
+    try:
+        size, _, _ = lot_amounts(maker_price, raw, "BUY")
+    except ValueError:
+        return 0.0
+    return float(size)
+
+
+def pair_prices_ok(
+    yes_price: float,
+    no_price: float,
+    yes_ceiling: float,
+    no_ceiling: float,
+    max_combined: float,
+    min_margin: float,
+    net: Optional[float] = None,
+) -> bool:
+    """True when both legs are inside the price band and the pair still pays.
+
+    `net` is the combined cost after taker fees. The raw sum still has to clear
+    the broken-book floor.
+    """
+    if yes_price < MIN_LEG_PRICE or no_price < MIN_LEG_PRICE:
+        return False
+    if yes_price >= yes_ceiling or no_price >= no_ceiling:
+        return False
+    raw = yes_price + no_price
+    if raw < MIN_COMBINED_COST:
+        return False
+    priced = raw if net is None else net
+    if priced >= max_combined:
+        return False
+    return (1.0 - priced) >= min_margin
+
+
+def both_taker_ok(
+    yes_ask: float,
+    no_ask: float,
+    yes_depth: float,
+    no_depth: float,
+    shares: float,
+    rate: float,
+) -> bool:
+    """True when both asks can fill the whole order and the fee-adjusted sum is under $0.90."""
+    if shares < MIN_ORDER_SHARES:
+        return False
+    if yes_ask < MIN_LEG_PRICE or no_ask < MIN_LEG_PRICE:
+        return False
+    if yes_ask + no_ask > BOTH_TAKER_RAW_MAX + 1e-9:
+        return False
+    if yes_depth + 1e-9 < shares or no_depth + 1e-9 < shares:
+        return False
+    net = net_pair_cost(yes_ask, no_ask, rate, {"YES", "NO"})
+    return net < BOTH_TAKER_NET_MAX - 1e-12
+
+
+def choose_maker(
+    yes_ask: float,
+    no_ask: float,
+    yes_depth: float,
+    no_depth: float,
+    yes_ceiling: float,
+    no_ceiling: float,
+    max_combined: float,
+    min_margin: float,
+    yes_spread: float = 0.0,
+    no_spread: float = 0.0,
+    rate: float = 0.0,
+) -> Optional[Tuple[str, float, float]]:
+    """Rest the cheaper ask. A wider spread wins a tie. Returns (side, maker price, other ask)."""
+    candidates = []
+    for side, ask, other, ceiling, other_depth, spread, rank in (
+        ("YES", yes_ask, no_ask, yes_ceiling, no_depth, yes_spread, 0),
+        ("NO", no_ask, yes_ask, no_ceiling, yes_depth, no_spread, 1),
+    ):
+        limit = maker_limit(ask, ceiling)
+        if limit <= 0:
+            continue
+        yes_price, no_price = (limit, other) if side == "YES" else (other, limit)
+        taker_side = "NO" if side == "YES" else "YES"
+        net = net_pair_cost(yes_price, no_price, rate, {taker_side})
+        if not pair_prices_ok(
+            yes_price, no_price, yes_ceiling, no_ceiling, max_combined, min_margin, net=net
+        ):
+            continue
+        candidates.append((ask, -spread, -other_depth, rank, side, limit, other))
+    if not candidates:
+        return None
+    _ask, _spread, _depth, _rank, side, limit, other = min(candidates)
+    return side, limit, other
+
+
+def matched_shares(order: Dict[str, Any]) -> float:
+    """Shares already filled on an order payload."""
+    for key in ("size_matched", "sizeMatched", "matched_amount"):
+        value = order.get(key)
+        if value not in (None, ""):
+            return float(value)
+    return 0.0
+
+
+def order_is_open(order: Dict[str, Any]) -> bool:
+    """True while the order can still match more shares."""
+    status = str(order.get("status") or "").lower()
+    if status in {"live", "open", "delayed", "unmatched"}:
+        return True
+    if status in {"matched", "canceled", "cancelled", "filled", "expired"}:
+        return False
+    original = float(
+        order.get("original_size") or order.get("originalSize") or order.get("size") or 0
+    )
+    return original > matched_shares(order) + 1e-6
+
+
+def _resting_buy(orders: List[Dict[str, Any]], token_id: str) -> Optional[Dict[str, Any]]:
+    """An open BUY on this token, including one that has already started to fill."""
+    for order in orders:
+        asset = str(order.get("asset_id") or order.get("assetId") or "")
+        if asset != token_id:
+            continue
+        if str(order.get("side") or "").upper() != "BUY":
+            continue
+        original = float(order.get("original_size") or order.get("size") or 0)
+        matched = matched_shares(order)
+        if original - matched > 0.01 or matched > 0:
+            return order
+    return None
 
 
 def _timestamp(value: Any) -> float:
@@ -161,6 +395,9 @@ class GabagoolStrategy:
         self.stats_tracker = stats_tracker
         self.db = db
         self.logger = logging.getLogger("gabagool_strategy")
+        self._hedge_lock: Optional[asyncio.Lock] = None
+        self._fill_feed = None
+        self._fill_feed_warned = False
 
         # Parse config
         self.config = StrategyConfig(
@@ -183,52 +420,79 @@ class GabagoolStrategy:
             PAIR_BALANCE_FRACTION * 100,
         )
 
-    async def scan_opportunities(self) -> int:
+    async def scan_opportunities(self, allow_new: bool = True) -> int:
         """
         Scan for arbitrage opportunities in target markets.
 
+        A resting maker is hedged even while new entries are paused.
+        `allow_new` only blocks posting another maker.
+
         Returns:
-            Number of arbitrages executed
+            Number of pairs completed this pass
         """
         executed = 0
+        if self._open_makers() and not self._dry():
+            self._heartbeat()
+            self._ensure_fill_feed()
+        for row in self._open_makers():
+            try:
+                if await self._advance_maker(row):
+                    executed += 1
+            except Exception as e:
+                self.logger.error(
+                    "Maker advance failed for %s: %s",
+                    str(row.get("market_id", ""))[:16], e,
+                )
 
-        # Get 15-minute markets from Gamma API via TradingBot
         markets = await self._discover_markets()
-
         if not markets:
             self.logger.debug("No target markets found")
-            return 0
+            return executed
 
         self.logger.debug("Scanning %d markets for arbitrage", len(markets))
         await self._cancel_loser_if_winner_ran(markets)
+        open_ids = {row["market_id"] for row in self._open_makers()}
+        open_orders: List[Dict[str, Any]] = []
+        if not self._dry():
+            open_orders = await asyncio.to_thread(self.bot.get_open_orders)
 
         for market in markets:
             try:
-                # Get current prices (wrap sync calls in to_thread)
+                if market.id in open_ids:
+                    continue
+                adopted = self._adopt_resting(market, open_orders)
+                if adopted is not None:
+                    open_ids.add(market.id)
+                    if await self._advance_maker(adopted):
+                        executed += 1
+                    continue
+                if not allow_new or self._window_already_taken(market.id):
+                    continue
+
                 yes_price = await asyncio.to_thread(
                     self.bot.get_price, market.yes_token_id, "BUY"
                 )
                 no_price = await asyncio.to_thread(
                     self.bot.get_price, market.no_token_id, "BUY"
                 )
-
-                # Skip if prices unavailable
-                if yes_price <= 0 or no_price <= 0:
-                    continue
-                if not self._has_time(market):
+                if yes_price <= 0 or no_price <= 0 or not self._has_time(market):
                     continue
 
-                # Check for arbitrage opportunity
-                if self._is_opportunity(yes_price, no_price):
-                    self.logger.info(
-                        "Found opportunity: %s | YES: $%.4f, NO: $%.4f | Combined: $%.4f",
-                        market.id[:16], yes_price, no_price, yes_price + no_price
-                    )
-                    success = await self.execute_arbitrage(
-                        market, yes_price, no_price
-                    )
-                    if success:
-                        executed += 1
+                if enabled():
+                    if self._is_opportunity(yes_price, no_price):
+                        self.logger.info(
+                            "Found opportunity: %s | YES: $%.4f, NO: $%.4f | Combined: $%.4f",
+                            market.id[:16], yes_price, no_price, yes_price + no_price,
+                        )
+                        if await self.execute_arbitrage(market, yes_price, no_price):
+                            executed += 1
+                    continue
+
+                entered = await self._enter(market, yes_price, no_price)
+                if entered == "taken":
+                    executed += 1
+                elif entered == "maker":
+                    open_ids.add(market.id)
 
             except Exception as e:
                 self.logger.error(
@@ -337,37 +601,15 @@ class GabagoolStrategy:
         return found
 
     def _is_opportunity(self, yes_price: float, no_price: float) -> bool:
-        """
-        Check if prices represent an arbitrage opportunity.
-
-        Args:
-            yes_price: Current YES price
-            no_price: Current NO price
-
-        Returns:
-            True if opportunity exists
-        """
-        # Both prices must be below thresholds
-        if yes_price < MIN_LEG_PRICE or no_price < MIN_LEG_PRICE:
-            return False
-        if yes_price >= self.config.yes_threshold:
-            return False
-        if no_price >= self.config.no_threshold:
-            return False
-
-        # Combined cost must leave profit margin
-        combined_cost = yes_price + no_price
-        if combined_cost < MIN_COMBINED_COST:
-            return False
-        if combined_cost >= self.config.max_combined_cost:
-            return False
-
-        # Profit margin check
-        profit_margin = 1.0 - combined_cost
-        if profit_margin < self.config.min_profit_margin:
-            return False
-
-        return True
+        """True when these YES and NO prices are still a pair worth holding."""
+        return pair_prices_ok(
+            yes_price,
+            no_price,
+            self.config.yes_threshold,
+            self.config.no_threshold,
+            self.config.max_combined_cost,
+            self.config.min_profit_margin,
+        )
 
     def _has_time(self, market: Market) -> bool:
         """Skip a book that expires inside min_time_to_resolution."""
@@ -378,6 +620,540 @@ class GabagoolStrategy:
             end = end.replace(tzinfo=timezone.utc)
         left = (end - datetime.now(timezone.utc)).total_seconds()
         return left >= self.config.min_time_to_resolution
+
+    def _dry(self) -> bool:
+        return bool(getattr(getattr(self.bot, "config", None), "dry_run", False))
+
+    def _lock(self) -> asyncio.Lock:
+        if self._hedge_lock is None:
+            self._hedge_lock = asyncio.Lock()
+        return self._hedge_lock
+
+    def _net_ok(self, yes_price: float, no_price: float, taker_sides: set, slug: str) -> bool:
+        net = net_pair_cost(yes_price, no_price, fee_rate_for_slug(slug), taker_sides)
+        return pair_prices_ok(
+            yes_price,
+            no_price,
+            self.config.yes_threshold,
+            self.config.no_threshold,
+            self.config.max_combined_cost,
+            self.config.min_profit_margin,
+            net=net,
+        )
+
+    def _ensure_fill_feed(self) -> None:
+        """Start the user stream once, so a maker fill hedges without waiting for the scan."""
+        if self._fill_feed is not None or self._dry():
+            return
+        clob = getattr(self.bot, "clob", None)
+        creds = getattr(clob, "api_creds", None) if clob else None
+        if creds is None or not getattr(creds, "api_key", ""):
+            if not self._fill_feed_warned:
+                self.logger.warning("User fill feed not started; hedges wait for the next scan")
+                self._fill_feed_warned = True
+            return
+        from src.user_feed import UserFillFeed
+
+        loop = asyncio.get_running_loop()
+
+        def on_fill(fill: Any) -> None:
+            asyncio.run_coroutine_threadsafe(self._on_fill(fill), loop)
+
+        self._fill_feed = UserFillFeed(creds, on_fill)
+        self._fill_feed.start()
+        self.logger.info("User fill feed started")
+
+    async def _on_fill(self, fill: Any) -> None:
+        """Hedge the shares the user stream just reported on a resting maker."""
+        async with self._lock():
+            row = None
+            for item in self._open_makers():
+                if item.get("order_id") == fill.order_id:
+                    row = item
+                    break
+            if row is None:
+                return
+            if fill.price > 0:
+                row["price"] = min(float(row["price"]), fill.price)
+            matched = float(fill.size_matched)
+            order = {
+                "status": "matched" if matched + 1e-9 >= float(row["shares"]) else "live",
+                "size_matched": matched,
+            }
+            await self._hedge_fill(row, order)
+
+    def _heartbeat(self) -> None:
+        """Arm the cancel-on-silence loop once a maker is resting."""
+        if self._dry():
+            return
+        start = getattr(self.bot, "ensure_order_heartbeat", None)
+        if start:
+            start()
+
+    def _open_makers(self) -> List[dict]:
+        getter = getattr(self.db, "maker_legs_open", None)
+        if getter is None:
+            return []
+        return [dict(row) for row in getter()]
+
+    def _maker_row(self, market_id: str) -> Optional[dict]:
+        for row in self._open_makers():
+            if row["market_id"] == market_id:
+                return row
+        return None
+
+    async def _enter(self, market: Market, yes_price: float, no_price: float) -> str:
+        """Take both asks when the book is badly mispriced. Otherwise rest the cheaper side."""
+        yes_book = await asyncio.to_thread(self.bot.get_order_book, market.yes_token_id)
+        no_book = await asyncio.to_thread(self.bot.get_order_book, market.no_token_id)
+        yes_ask = best_ask(yes_book) or yes_price
+        no_ask = best_ask(no_book) or no_price
+        rate = fee_rate_for_slug(market.slug or "")
+        available = await asyncio.to_thread(self.bot.available_collateral)
+        shares = pair_shares(side_budget(available), yes_ask, no_ask)
+        if both_taker_ok(
+            yes_ask, no_ask,
+            ask_depth(yes_book, yes_ask), ask_depth(no_book, no_ask),
+            shares, rate,
+        ):
+            return await self._take_both(market, yes_ask, no_ask, shares, rate)
+        if await self._rest_maker(market, yes_book, no_book, yes_ask, no_ask, rate):
+            return "maker"
+        return ""
+
+    async def _take_both(
+        self,
+        market: Market,
+        yes_ask: float,
+        no_ask: float,
+        shares: float,
+        rate: float,
+    ) -> str:
+        """FOK both asks. One fill without the other is sold immediately."""
+        market_id = market.id
+        net = net_pair_cost(yes_ask, no_ask, rate, {"YES", "NO"})
+        _, yes_units, _ = lot_amounts(yes_ask, shares, "BUY")
+        _, no_units, _ = lot_amounts(no_ask, shares, "BUY")
+        yes_cost = int(yes_units) / 1_000_000
+        no_cost = int(no_units) / 1_000_000
+        is_valid, reason = self.risk_manager.validate_arbitrage(
+            market_id, yes_ask, no_ask, (yes_cost + no_cost) / 2,
+            self.position_tracker.active_positions,
+        )
+        if not is_valid:
+            self.logger.warning("Risk validation failed for %s: %s", market_id[:16], reason)
+            return ""
+        self.logger.info(
+            "Both taker FOK %.2f | YES $%.4f + NO $%.4f | net $%.4f | %s",
+            shares, yes_ask, no_ask, net, market.slug or market_id[:16],
+        )
+        yes_order, no_order = await asyncio.gather(
+            asyncio.to_thread(
+                self.bot.place_order, market.yes_token_id, yes_ask, shares, "BUY", "FOK",
+            ),
+            asyncio.to_thread(
+                self.bot.place_order, market.no_token_id, no_ask, shares, "BUY", "FOK",
+            ),
+        )
+        if yes_order and no_order:
+            self._book_pair(
+                market_id, shares, yes_ask, yes_cost, shares, no_ask, no_cost,
+                str(yes_order.get("orderID") or ""), str(no_order.get("orderID") or ""),
+                market.end_date, market.slug or "",
+                market.yes_token_id, market.no_token_id,
+                1.0 - net,
+            )
+            return "taken"
+        if not yes_order and not no_order:
+            self.logger.info("Both FOK missed %s", market_id[:16])
+            return ""
+        if yes_order:
+            token, price = market.yes_token_id, yes_ask
+        else:
+            token, price = market.no_token_id, no_ask
+        self.logger.error("One FOK missed %s, selling the filled leg", market_id[:16])
+        self._record_failed(market_id, yes_ask, no_ask, yes_cost, no_cost, "one taker leg missed")
+        await self._flatten(token, shares)
+        return ""
+
+    async def _rest_maker(
+        self,
+        market: Market,
+        yes_book: Dict[str, Any],
+        no_book: Dict[str, Any],
+        yes_ask: float,
+        no_ask: float,
+        rate: float,
+    ) -> bool:
+        """Post the cheaper side as a post-only buy. It is cancelled after QUOTE_SECONDS."""
+        market_id = market.id
+        plan = choose_maker(
+            yes_ask,
+            no_ask,
+            ask_depth(yes_book, yes_ask),
+            ask_depth(no_book, no_ask),
+            self.config.yes_threshold,
+            self.config.no_threshold,
+            self.config.max_combined_cost,
+            self.config.min_profit_margin,
+            book_spread(yes_book),
+            book_spread(no_book),
+            rate,
+        )
+        if plan is None:
+            return False
+        side, limit, other = plan
+        if side == "YES":
+            maker_token, taker_token = market.yes_token_id, market.no_token_id
+            taker_book = no_book
+            yes_px, no_px = limit, other
+            taker_sides = {"NO"}
+        else:
+            maker_token, taker_token = market.no_token_id, market.yes_token_id
+            taker_book = yes_book
+            yes_px, no_px = other, limit
+            taker_sides = {"YES"}
+
+        available = await asyncio.to_thread(self.bot.available_collateral)
+        shares = pair_shares(side_budget(available), limit, other)
+        if shares < MIN_ORDER_SHARES:
+            self.logger.info(
+                "Skipping %s: lot below the %s-share minimum",
+                market_id[:16], MIN_ORDER_SHARES,
+            )
+            return False
+        if ask_depth(taker_book, other) < shares:
+            self.logger.info("Skipping %s: taker ask is thinner than the order", market_id[:16])
+            return False
+
+        _, maker_units, _ = lot_amounts(limit, shares, "BUY")
+        _, taker_units, _ = lot_amounts(other, shares, "BUY")
+        maker_cost = int(maker_units) / 1_000_000
+        taker_cost = int(taker_units) / 1_000_000
+        is_valid, reason = self.risk_manager.validate_arbitrage(
+            market_id,
+            yes_px,
+            no_px,
+            (maker_cost + taker_cost) / 2,
+            self.position_tracker.active_positions,
+        )
+        if not is_valid:
+            self.logger.warning("Risk validation failed for %s: %s", market_id[:16], reason)
+            return False
+
+        now = time.time()
+        quote_until = now + QUOTE_SECONDS
+        resolves_at = 0.0
+        backstop = 0
+        if market.end_date is not None:
+            end = market.end_date
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            resolves_at = end.timestamp()
+            backstop = gtd_expiration(
+                now, resolves_at - self.config.min_time_to_resolution
+            )
+        order_type = "GTD" if backstop else "GTC"
+        expiration = str(backstop) if backstop else "0"
+        net = net_pair_cost(yes_px, no_px, rate, taker_sides)
+        self.logger.info(
+            "Maker %s %s %.2f @ $%.4f for %ds | other ask $%.4f | net $%.4f | %s",
+            side, order_type, shares, limit, QUOTE_SECONDS, other, net,
+            market.slug or market_id[:16],
+        )
+        result = await asyncio.to_thread(
+            self.bot.place_order,
+            maker_token,
+            limit,
+            shares,
+            "BUY",
+            order_type,
+            expiration,
+            True,
+        )
+        if not result:
+            self.logger.info("Maker rejected %s", market_id[:16])
+            return False
+        order_id = str(result.get("orderID") or result.get("id") or "")
+        if not order_id:
+            self.logger.error("Maker accepted without an order id on %s", market_id[:16])
+            return False
+        self.db.maker_leg_save(
+            market_id,
+            order_id,
+            side,
+            maker_token,
+            taker_token,
+            limit,
+            shares,
+            quote_until,
+            resolves_at,
+            market.slug or "",
+        )
+        self._heartbeat()
+        self._ensure_fill_feed()
+        self.logger.info("Maker resting: %s", order_id)
+        return True
+
+    async def _advance_maker(self, row: dict) -> bool:
+        """One maker at a time, so a websocket fill and the scan cannot hedge twice."""
+        async with self._lock():
+            return await self._advance_maker_body(row)
+
+    async def _advance_maker_body(self, row: dict) -> bool:
+        """Hedge a fill, or cancel the maker once its deadline or the edge is gone."""
+        if self._dry():
+            if time.time() >= float(row["die_at"]):
+                self.logger.info("Maker expired %s", str(row["market_id"])[:16])
+                self.db.maker_leg_finish(row["market_id"])
+            return False
+
+        order = await asyncio.to_thread(self.bot.get_order, row["order_id"])
+        if not order:
+            self.logger.warning("Maker order %s not readable", str(row["order_id"])[:10])
+            return False
+        if order_is_open(order) and (
+            time.time() >= float(row["die_at"]) or not await self._maker_still_edge(row)
+        ):
+            self.logger.info("Cancelling maker %s", str(row["order_id"])[:10])
+            await asyncio.to_thread(self.bot.cancel_order, row["order_id"])
+            fresh = await asyncio.to_thread(self.bot.get_order, row["order_id"])
+            order = dict(fresh or order)
+            order["status"] = "canceled"
+        return await self._hedge_fill(row, order)
+
+    async def _maker_still_edge(self, row: dict) -> bool:
+        other = await asyncio.to_thread(self.bot.get_price, row["complement_token_id"], "BUY")
+        if other <= 0:
+            return True
+        slug = row.get("slug") or ""
+        if row["side"] == "YES":
+            return self._net_ok(float(row["price"]), other, {"NO"}, slug)
+        return self._net_ok(other, float(row["price"]), {"YES"}, slug)
+
+    async def _hedge_fill(self, row: dict, order: Dict[str, Any]) -> bool:
+        """Take the other side for newly filled maker shares. Sell them if that misses."""
+        matched = matched_shares(order)
+        hedged = float(row["hedged_shares"] or 0)
+        unhedged = matched - hedged
+        if unhedged < MIN_ORDER_SHARES - 1e-9:
+            if not order_is_open(order):
+                if unhedged > 0.01:
+                    self.logger.error(
+                        "Maker left %.2f unhedged shares, below the sell minimum",
+                        unhedged,
+                    )
+                self.db.maker_leg_finish(row["market_id"])
+            return False
+
+        other_ask = await asyncio.to_thread(
+            self.bot.get_price, row["complement_token_id"], "BUY"
+        )
+        if other_ask <= 0:
+            return await self._give_up_fill(row, order, unhedged, hedged)
+        try:
+            lot_s, _, _ = lot_amounts(other_ask, unhedged, "BUY")
+        except ValueError:
+            return False
+        lot = float(lot_s)
+        if lot < MIN_ORDER_SHARES:
+            if not order_is_open(order):
+                self.db.maker_leg_finish(row["market_id"])
+            return False
+
+        book = await asyncio.to_thread(self.bot.get_order_book, row["complement_token_id"])
+        yes_px, no_px = (
+            (float(row["price"]), other_ask)
+            if row["side"] == "YES"
+            else (other_ask, float(row["price"]))
+        )
+        can_take = (
+            self._net_ok(
+                yes_px, no_px,
+                {"NO"} if row["side"] == "YES" else {"YES"},
+                row.get("slug") or "",
+            )
+            and ask_depth(book, other_ask) >= lot
+        )
+        if can_take:
+            taker = await asyncio.to_thread(
+                self.bot.place_order,
+                row["complement_token_id"],
+                other_ask,
+                lot,
+                "BUY",
+                "FOK",
+            )
+            if taker:
+                self._book_hedge(row, lot, other_ask, str(taker.get("orderID") or ""))
+                dealt = hedged + lot
+                self.db.maker_leg_hedged(row["market_id"], dealt)
+                row["hedged_shares"] = dealt
+                if not order_is_open(order) and matched - dealt < 0.01:
+                    self.db.maker_leg_finish(row["market_id"])
+                self.logger.info(
+                    "Taker filled %s %.2f @ $%.4f against maker %s",
+                    "NO" if row["side"] == "YES" else "YES",
+                    lot,
+                    other_ask,
+                    str(row["order_id"])[:10],
+                )
+                return True
+            self.logger.error(
+                "Taker FOK missed %s after the maker filled, selling the maker leg",
+                str(row["market_id"])[:16],
+            )
+        return await self._give_up_fill(row, order, lot, hedged)
+
+    async def _give_up_fill(self, row: dict, order: Dict[str, Any], lot: float, hedged: float) -> bool:
+        """Cancel whatever is still resting and sell the shares leg 2 did not take."""
+        if order_is_open(order):
+            await asyncio.to_thread(self.bot.cancel_order, row["order_id"])
+            fresh = await asyncio.to_thread(self.bot.get_order, row["order_id"])
+            if fresh:
+                latest = matched_shares(fresh) - hedged
+                if latest >= MIN_ORDER_SHARES:
+                    try:
+                        lot_s, _, _ = lot_amounts(float(row["price"]), latest, "BUY")
+                        lot = float(lot_s)
+                    except ValueError:
+                        pass
+        sold = await self._flatten(row["token_id"], lot)
+        if not sold:
+            return False
+        dealt = hedged + lot
+        self.db.maker_leg_hedged(row["market_id"], dealt)
+        if hedged < 0.01:
+            maker_price = float(row["price"])
+            other = maker_price
+            yes_px, no_px = (maker_price, other) if row["side"] == "YES" else (other, maker_price)
+            cost = lot * maker_price
+            self._record_failed(row["market_id"], yes_px, no_px, cost, cost, "taker missed, maker sold")
+        self.db.maker_leg_finish(row["market_id"])
+        return False
+
+    def _book_hedge(self, row: dict, shares: float, other_ask: float, taker_order_id: str) -> None:
+        """Record a completed pair from a maker fill and the taker that followed it."""
+        maker_price = float(row["price"])
+        _, maker_units, _ = lot_amounts(maker_price, shares, "BUY")
+        _, taker_units, _ = lot_amounts(other_ask, shares, "BUY")
+        maker_cost = int(maker_units) / 1_000_000
+        taker_cost = int(taker_units) / 1_000_000
+        if row["side"] == "YES":
+            yes_shares, yes_price, yes_cost = shares, maker_price, maker_cost
+            no_shares, no_price, no_cost = shares, other_ask, taker_cost
+            yes_order, no_order = row["order_id"], taker_order_id
+            yes_token, no_token = row["token_id"], row["complement_token_id"]
+        else:
+            yes_shares, yes_price, yes_cost = shares, other_ask, taker_cost
+            no_shares, no_price, no_cost = shares, maker_price, maker_cost
+            yes_order, no_order = taker_order_id, row["order_id"]
+            yes_token, no_token = row["complement_token_id"], row["token_id"]
+
+        resolves_at = None
+        if row.get("resolves_at"):
+            resolves_at = datetime.fromtimestamp(float(row["resolves_at"]), timezone.utc)
+        slug = row.get("slug") or ""
+        market_id = row["market_id"]
+        taker_side = "NO" if row["side"] == "YES" else "YES"
+        margin = 1.0 - net_pair_cost(
+            yes_price, no_price, fee_rate_for_slug(slug), {taker_side}
+        )
+        self._book_pair(
+            market_id, yes_shares, yes_price, yes_cost, no_shares, no_price, no_cost,
+            yes_order, no_order, resolves_at, slug, yes_token, no_token, margin,
+        )
+
+    def _book_pair(
+        self,
+        market_id: str,
+        yes_shares: float,
+        yes_price: float,
+        yes_cost: float,
+        no_shares: float,
+        no_price: float,
+        no_cost: float,
+        yes_order: str,
+        no_order: str,
+        resolves_at: Any,
+        slug: str,
+        yes_token: str,
+        no_token: str,
+        margin: float,
+    ) -> None:
+        self.position_tracker.add_yes_position(
+            market_id=market_id,
+            shares=yes_shares,
+            cost=yes_cost,
+            yes_token_id=yes_token,
+            no_token_id=no_token,
+            resolves_at=resolves_at,
+            slug=slug,
+        )
+        self.position_tracker.add_no_position(
+            market_id=market_id,
+            shares=no_shares,
+            cost=no_cost,
+            yes_token_id=yes_token,
+            no_token_id=no_token,
+            resolves_at=resolves_at,
+            slug=slug,
+        )
+        self.stats_tracker.record_trade(
+            market_id=market_id,
+            yes_price=yes_price,
+            no_price=no_price,
+            profit_margin=margin,
+            trade_size=(yes_cost + no_cost) / 2,
+        )
+        self.db.save_trade(market_id, "YES", yes_shares, yes_price, yes_cost, yes_order)
+        self.db.save_trade(market_id, "NO", no_shares, no_price, no_cost, no_order)
+        position = self.position_tracker.get_position(market_id)
+        if position:
+            self.db.save_position(position)
+
+    def _adopt_resting(self, market: Market, orders: List[Dict[str, Any]]) -> Optional[dict]:
+        """Track a maker this process did not save, so a restart still hedges it."""
+        found = None
+        side = ""
+        for token, label in ((market.yes_token_id, "YES"), (market.no_token_id, "NO")):
+            found = _resting_buy(orders, token)
+            if found:
+                side = label
+                break
+        if not found or not side:
+            return None
+        order_id = str(found.get("id") or found.get("orderID") or "")
+        price = float(found.get("price") or 0)
+        shares = float(found.get("original_size") or found.get("size") or 0)
+        if not order_id or price <= 0 or shares <= 0:
+            return None
+        maker_token = market.yes_token_id if side == "YES" else market.no_token_id
+        taker_token = market.no_token_id if side == "YES" else market.yes_token_id
+        opened = _timestamp(found.get("created_at"))
+        die_at = (opened if opened > 0 else time.time()) + QUOTE_SECONDS
+        end = market.end_date
+        resolves_at = 0.0
+        if end is not None:
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            resolves_at = end.timestamp()
+        self.logger.info("Adopting resting %s maker %s", side, order_id[:10])
+        self.db.maker_leg_save(
+            market.id,
+            order_id,
+            side,
+            maker_token,
+            taker_token,
+            price,
+            shares,
+            die_at,
+            resolves_at,
+            market.slug or "",
+        )
+        self._heartbeat()
+        self._ensure_fill_feed()
+        return self._maker_row(market.id)
 
     async def execute_arbitrage(
         self,
@@ -487,35 +1263,9 @@ class GabagoolStrategy:
                     "NEX batch accepted off-chain; shares unsellable until CONFIRMED"
                 )
             else:
-                yes_order = await asyncio.to_thread(
-                    self.bot.place_order,
-                    market.yes_token_id,
-                    yes_price,
-                    yes_shares,
-                    "BUY",
-                    "FOK",
-                )
-                if not yes_order:
-                    self.logger.info("YES FOK missed %s", market_id[:16])
-                    return False
-                self.logger.info("YES order placed: %s", yes_order.get("orderID", ""))
-                no_order = await asyncio.to_thread(
-                    self.bot.place_order,
-                    market.no_token_id,
-                    no_price,
-                    no_shares,
-                    "BUY",
-                    "FOK",
-                )
-                if not no_order:
-                    self.logger.error(
-                        "NO FOK missed %s after YES filled, selling the YES leg",
-                        market_id[:16],
-                    )
-                    self._record_failed(market_id, yes_price, no_price, yes_cost, no_cost, "NO leg missed")
-                    await self._flatten(market.yes_token_id, yes_shares)
-                    return False
-                self.logger.info("NO order placed: %s", no_order.get("orderID", ""))
+                # CLOB entries rest one maker, then take the other side on a fill.
+                self.logger.error("CLOB pairs rest a maker first; this path is NEX only")
+                return False
 
             # Update position tracker
             self.position_tracker.add_yes_position(
@@ -600,21 +1350,23 @@ class GabagoolStrategy:
         )
         self.stats_tracker.update_trade_result(market_id, "failed", 0.0, notes)
 
-    async def _flatten(self, token_id: str, shares: float) -> None:
+    async def _flatten(self, token_id: str, shares: float) -> bool:
         """Sell a leg that filled while its pair did not."""
         if shares < MIN_ORDER_SHARES:
             self.logger.error("Lone fill %.2f shares is below the sell minimum", shares)
-            return
+            return False
         bid = await asyncio.to_thread(self.bot.get_price, token_id, "SELL")
         if bid <= 0:
             self.logger.error("No bid to flatten token %s", token_id[:16])
-            return
+            return False
         self.logger.info("Flattening lone fill: SELL %.2f @ $%.4f", shares, bid)
         sold = await asyncio.to_thread(
             self.bot.place_order, token_id, bid, shares, "SELL", "FOK"
         )
         if not sold:
             self.logger.error("Flatten FOK missed for %s", token_id[:16])
+            return False
+        return True
 
     def get_status(self) -> Dict[str, Any]:
         """Get strategy status summary."""

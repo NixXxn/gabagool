@@ -485,17 +485,16 @@ class GabagoolBot:
                     await asyncio.sleep(60)
                     continue
 
-                # A due or in-flight payout must not size new pairs off the
-                # pre-payout balance. Resting orders stay up; only new entries wait.
-                if not (self.payout and self.payout.blocks_entries()):
-                    # strategy.scan_opportunities() is async but calls sync bot methods
-                    executed = await self.strategy.scan_opportunities()
+                # A due or in-flight payout must not size a new maker off the
+                # pre-payout balance. A maker that already filled is still hedged.
+                allow_new = not (self.payout and self.payout.blocks_entries())
+                executed = await self.strategy.scan_opportunities(allow_new=allow_new)
 
-                    if executed > 0:
-                        self.consecutive_failures = 0
-                        self.logger.info(
-                            "Executed %d arbitrage(s) in loop %d", executed, loop_count
-                        )
+                if executed > 0:
+                    self.consecutive_failures = 0
+                    self.logger.info(
+                        "Executed %d arbitrage(s) in loop %d", executed, loop_count
+                    )
 
                 closed = self._settle_due_positions()
                 if closed:

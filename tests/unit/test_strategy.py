@@ -9,16 +9,26 @@ Author: AI-Generated
 Created: 2026-01-26
 """
 
+import asyncio
+import tempfile
+import time
 import unittest
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from src.config import Config
+from src.db import TradingDatabase
+from src.gamma_client import Market
+from src.position_tracker import PositionTracker
+from src.stats_tracker import StatsTracker
 from strategies.gabagool_strategy import (
     GabagoolStrategy, StrategyConfig, ask_depth, winner_ran, side_budget,
+    both_taker_ok, choose_maker, fee_rate_for_slug, gtd_expiration, maker_limit,
+    net_pair_cost, order_is_open, pair_shares, taker_fee_per_share,
 )
 
 
@@ -215,6 +225,285 @@ class TestGabagoolStrategy(unittest.TestCase):
         self.assertIn("config", status)
         self.assertIn("positions", status)
         self.assertIn("stats", status)
+
+
+class TestHybridEntry(unittest.TestCase):
+    """Leg 1 is a post-only GTD. Leg 2 is a FOK only after that fill."""
+
+    def test_maker_price_sits_under_the_ask(self):
+        self.assertEqual(maker_limit(0.40, 0.46), 0.39)
+        self.assertEqual(maker_limit(0.46, 0.46), 0.45)
+        self.assertEqual(maker_limit(0.30, 0.46), 0.0)
+
+    def test_gtd_needs_three_minutes_of_runway(self):
+        now = 1_000_000
+        self.assertEqual(gtd_expiration(now, now + 600), now + 660)
+        self.assertEqual(gtd_expiration(now, now + 100), 0)
+
+    def test_pair_is_equal_shares_inside_both_budgets(self):
+        self.assertEqual(pair_shares(15, 0.39, 0.42), 35.71)
+
+    def test_rests_the_cheaper_ask(self):
+        # YES is cheaper even though its hedge book is only 1 share deep.
+        choice = choose_maker(
+            0.40, 0.44, 1, 100, 0.46, 0.46, 0.96, 0.03,
+            yes_spread=0.01, no_spread=0.08, rate=0.05,
+        )
+        self.assertEqual(choice, ("YES", 0.39, 0.44))
+
+    def test_fee_curve_and_both_taker_gate(self):
+        self.assertEqual(fee_rate_for_slug("btc-updown-15m-1"), 0.05)
+        self.assertEqual(fee_rate_for_slug("btc-updown-1h-1"), 0.01)
+        self.assertEqual(fee_rate_for_slug("eth-updown-15m-1"), 0.01)
+        self.assertAlmostEqual(taker_fee_per_share(0.50, 0.05), 0.0125)
+        self.assertAlmostEqual(taker_fee_per_share(0.40, 0.05), 0.012)
+        # 0.47 + 0.47 as two taker legs on BTC 15m.
+        net = net_pair_cost(0.47, 0.47, 0.05, {"YES", "NO"})
+        self.assertAlmostEqual(net, 0.94 + 2 * 0.05 * 0.47 * 0.53)
+        self.assertGreater(net, 0.96)
+        self.assertTrue(both_taker_ok(0.40, 0.40, 100, 100, 10, 0.05))
+        self.assertFalse(both_taker_ok(0.47, 0.47, 100, 100, 10, 0.05))
+        self.assertFalse(both_taker_ok(0.40, 0.40, 3, 100, 10, 0.05))
+
+    def test_open_order_statuses(self):
+        self.assertTrue(order_is_open({"status": "live", "size_matched": "0"}))
+        self.assertFalse(order_is_open({"status": "matched", "size_matched": "5"}))
+        self.assertFalse(order_is_open({"status": "canceled", "size_matched": "0"}))
+
+    def test_rests_a_gtd_then_takes_the_other_side(self):
+        asyncio.run(self._rests_then_takes())
+
+    async def _rests_then_takes(self):
+        bot = _BookBot(0.44, 0.44)
+        root = tempfile.mkdtemp()
+        db = TradingDatabase(str(Path(root) / "t.db"))
+        stats = StatsTracker(str(Path(root) / "stats.json"))
+        strategy = GabagoolStrategy(
+            bot=bot,
+            config={
+                "yes_threshold": 0.46,
+                "no_threshold": 0.46,
+                "max_combined_cost": 0.96,
+                "min_profit_margin": 0.03,
+            },
+            position_tracker=PositionTracker(),
+            risk_manager=type("Risk", (), {
+                "validate_arbitrage": lambda self, *args, **kwargs: (True, "OK"),
+            })(),
+            stats_tracker=stats,
+            db=db,
+        )
+        end = datetime.now(timezone.utc) + timedelta(hours=1)
+        market = Market(
+            id="btc-updown-15m-1",
+            slug="btc-updown-15m-1",
+            question="",
+            description="",
+            yes_token_id="yes-token-aaaa",
+            no_token_id="no-token-bbbb",
+            end_date=end,
+            active=True,
+            closed=False,
+            resolved=False,
+        )
+
+        async def discover():
+            return [market]
+
+        strategy._discover_markets = discover
+        await strategy.scan_opportunities()
+
+        self.assertEqual(len(bot.calls), 1)
+        first = bot.calls[0]
+        self.assertEqual(first["token_id"], "yes-token-aaaa")
+        self.assertEqual(first["order_type"], "GTD")
+        self.assertTrue(first["post_only"])
+        self.assertEqual(first["price"], 0.43)
+        self.assertEqual(first["size"], 34.09)
+        backstop = end.timestamp() - 120
+        self.assertEqual(first["expiration"], str(int(backstop) + 60))
+        quote_until = float(db.maker_legs_open()[0]["die_at"])
+        self.assertLess(quote_until - time.time(), 11)
+        self.assertGreater(quote_until - time.time(), 8)
+        self.assertTrue(bot.heartbeat)
+
+        bot.orders["0xmaker"] = {
+            "status": "matched",
+            "size_matched": "34.09",
+            "original_size": "34.09",
+        }
+        await strategy.scan_opportunities()
+
+        self.assertEqual(len(bot.calls), 2)
+        second = bot.calls[1]
+        self.assertEqual(second["token_id"], "no-token-bbbb")
+        self.assertEqual(second["order_type"], "FOK")
+        self.assertFalse(second["post_only"])
+        self.assertEqual(second["price"], 0.44)
+        self.assertEqual(second["size"], 34.09)
+        position = strategy.position_tracker.get_position(market.id)
+        self.assertEqual(position.yes_shares, 34.09)
+        self.assertEqual(position.no_shares, 34.09)
+        self.assertEqual(db.maker_legs_open(), [])
+        db.close()
+
+    def test_short_window_quotes_gtc_for_ten_seconds(self):
+        asyncio.run(self._short_window_quotes())
+
+    async def _short_window_quotes(self):
+        bot = _BookBot(0.44, 0.44)
+        root = tempfile.mkdtemp()
+        db = TradingDatabase(str(Path(root) / "t.db"))
+        strategy = GabagoolStrategy(
+            bot=bot,
+            config={
+                "yes_threshold": 0.46,
+                "no_threshold": 0.46,
+                "max_combined_cost": 0.96,
+                "min_profit_margin": 0.03,
+            },
+            position_tracker=PositionTracker(),
+            risk_manager=type("Risk", (), {
+                "validate_arbitrage": lambda self, *args, **kwargs: (True, "OK"),
+            })(),
+            stats_tracker=StatsTracker(str(Path(root) / "stats.json")),
+            db=db,
+        )
+        market = Market(
+            id="short",
+            slug="short",
+            question="",
+            description="",
+            yes_token_id="yes-token-aaaa",
+            no_token_id="no-token-bbbb",
+            end_date=datetime.now(timezone.utc) + timedelta(seconds=200),
+            active=True,
+            closed=False,
+            resolved=False,
+        )
+
+        async def discover():
+            return [market]
+
+        strategy._discover_markets = discover
+        await strategy.scan_opportunities()
+        self.assertEqual(len(bot.calls), 1)
+        self.assertEqual(bot.calls[0]["order_type"], "GTC")
+        self.assertEqual(bot.calls[0]["expiration"], "0")
+        self.assertTrue(bot.calls[0]["post_only"])
+        db.close()
+
+    def test_mispriced_book_takes_both_legs(self):
+        asyncio.run(self._takes_both())
+
+    async def _takes_both(self):
+        bot = _BookBot(0.40, 0.40)
+        root = tempfile.mkdtemp()
+        db = TradingDatabase(str(Path(root) / "t.db"))
+        strategy = GabagoolStrategy(
+            bot=bot,
+            config={
+                "yes_threshold": 0.46,
+                "no_threshold": 0.46,
+                "max_combined_cost": 0.96,
+                "min_profit_margin": 0.03,
+            },
+            position_tracker=PositionTracker(),
+            risk_manager=type("Risk", (), {
+                "validate_arbitrage": lambda self, *args, **kwargs: (True, "OK"),
+            })(),
+            stats_tracker=StatsTracker(str(Path(root) / "stats.json")),
+            db=db,
+        )
+        market = Market(
+            id="btc-updown-15m-cheap",
+            slug="btc-updown-15m-cheap",
+            question="",
+            description="",
+            yes_token_id="yes-token-aaaa",
+            no_token_id="no-token-bbbb",
+            end_date=datetime.now(timezone.utc) + timedelta(hours=1),
+            active=True,
+            closed=False,
+            resolved=False,
+        )
+
+        async def discover():
+            return [market]
+
+        strategy._discover_markets = discover
+        await strategy.scan_opportunities()
+        self.assertEqual(len(bot.calls), 2)
+        self.assertTrue(all(call["order_type"] == "FOK" and not call["post_only"] for call in bot.calls))
+        self.assertEqual(
+            {call["token_id"] for call in bot.calls},
+            {"yes-token-aaaa", "no-token-bbbb"},
+        )
+        position = strategy.position_tracker.get_position(market.id)
+        self.assertEqual(position.yes_shares, 37.5)
+        self.assertEqual(position.no_shares, 37.5)
+        self.assertEqual(db.maker_legs_open(), [])
+        db.close()
+
+
+class _BookBot:
+    """A two-sided book and a place_order recorder."""
+
+    def __init__(self, yes_ask, no_ask):
+        self.yes_ask = yes_ask
+        self.no_ask = no_ask
+        self.calls = []
+        self.orders = {}
+        self.heartbeat = False
+        self.config = type("Cfg", (), {"dry_run": False})()
+
+    def get_price(self, token_id, side="BUY"):
+        if side == "SELL":
+            return 0.30
+        return self.yes_ask if token_id.startswith("yes") else self.no_ask
+
+    def get_order_book(self, token_id):
+        ask = self.yes_ask if token_id.startswith("yes") else self.no_ask
+        bid = round(ask - 0.02, 2)
+        return {
+            "bids": [{"price": str(bid), "size": "100"}],
+            "asks": [{"price": str(ask), "size": "100"}],
+        }
+
+    def available_collateral(self):
+        return 100.0
+
+    def get_open_orders(self, market=None):
+        return []
+
+    def get_trades(self, token_id=None, limit=100):
+        return []
+
+    def get_order(self, order_id):
+        return self.orders.get(order_id)
+
+    def cancel_order(self, order_id):
+        return True
+
+    def ensure_order_heartbeat(self):
+        self.heartbeat = True
+
+    def place_order(
+        self, token_id, price, size, side="BUY", order_type="GTC",
+        expiration="0", post_only=False,
+    ):
+        self.calls.append({
+            "token_id": token_id,
+            "price": price,
+            "size": size,
+            "side": side,
+            "order_type": order_type,
+            "expiration": expiration,
+            "post_only": post_only,
+        })
+        if order_type == "GTD":
+            return {"orderID": "0xmaker", "status": "live"}
+        return {"orderID": "0xtaker", "status": "matched"}
 
 
 if __name__ == "__main__":

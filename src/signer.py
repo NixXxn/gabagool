@@ -107,6 +107,8 @@ class Order:
         nonce: Unused on V3 orders. Kept so older callers still construct.
         fee_rate_bps: Unused on V3 orders. Fees are set at match time.
         signature_type: 3 = deposit wallet (POLY_1271)
+        expiration: Unix seconds for a GTD, as a string. "0" on every other order.
+            Not part of the V3 signature. The CLOB reads it off the wire body.
     """
     token_id: str
     price: float
@@ -116,6 +118,7 @@ class Order:
     nonce: Optional[int] = None
     fee_rate_bps: int = 0
     signature_type: int = POLY_1271
+    expiration: str = "0"
 
     def __post_init__(self):
         """Validate and normalize order parameters."""
@@ -360,7 +363,7 @@ class OrderSigner:
                     "makerAmount": order.maker_amount,
                     "takerAmount": order.taker_amount,
                     "side": order.side,
-                    "expiration": "0",
+                    "expiration": str(order.expiration),
                     "signatureType": POLY_1271,
                     "timestamp": str(ts_ms),
                     "metadata": ZERO32,
@@ -383,6 +386,7 @@ class OrderSigner:
         nonce: Optional[int] = None,
         fee_rate_bps: int = 0,
         signature_type: int = POLY_1271,
+        expiration: str = "0",
     ) -> Dict[str, Any]:
         """
         Sign an order from dictionary parameters.
@@ -408,6 +412,7 @@ class OrderSigner:
             nonce=nonce,
             fee_rate_bps=fee_rate_bps,
             signature_type=signature_type,
+            expiration=str(expiration),
         )
         return self.sign_order(order)
 
