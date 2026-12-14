@@ -90,6 +90,11 @@ def ask_depth(book: Dict[str, Any], limit_price: float) -> float:
     return total
 
 
+def simulated_order_id(order_id: str) -> bool:
+    """True for an id the dry-run path invented. The CLOB rejects it as invalid."""
+    return str(order_id).startswith("dry_run_")
+
+
 def winner_ran(entry: float, current: float, gain: float = WINNER_GAIN) -> bool:
     """True when the filled side is up at least `gain` from its buy price."""
     if entry <= 0 or current <= 0:
@@ -407,7 +412,10 @@ class GabagoolStrategy:
             min_profit_margin=config.get("min_profit_margin", 0.03),
             trade_size=config.get("trade_size", 5.0),
             assets=config.get("assets", ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]),
-            timeframes=config.get("timeframes", ["15m", "1h"]),
+            timeframes=[
+                frame for frame in config.get("timeframes", ["15m", "1h"])
+                if frame in ("15m", "1h")
+            ] or ["15m", "1h"],
             min_time_to_resolution=config.get("min_time_to_resolution", 120),
         )
 
@@ -908,6 +916,14 @@ class GabagoolStrategy:
             if time.time() >= float(row["die_at"]):
                 self.logger.info("Maker expired %s", str(row["market_id"])[:16])
                 self.db.maker_leg_finish(row["market_id"])
+            return False
+
+        if simulated_order_id(row["order_id"]):
+            self.logger.info(
+                "Dropping simulated maker %s left over from dry run",
+                str(row["market_id"])[:16],
+            )
+            self.db.maker_leg_finish(row["market_id"])
             return False
 
         order = await asyncio.to_thread(self.bot.get_order, row["order_id"])

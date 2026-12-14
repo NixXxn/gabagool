@@ -12,8 +12,11 @@ class WindowSlugTest(unittest.TestCase):
         start = window_start(now, 3600)
         self.assertEqual(window_slug("BTC", "1h", start), f"btc-updown-1h-{start}")
         self.assertEqual(start % 3600, 0)
-        self.assertEqual(window_start(now, 300) % 300, 0)
-        self.assertEqual(window_slug("HYPE", "5m", window_start(now, 300)).split("-")[2], "5m")
+        self.assertNotIn("5m", GammaClient.WINDOWS)
+        self.assertEqual(set(GammaClient.WINDOWS), {"15m", "1h"})
+        start_15 = window_start(now, 900)
+        self.assertEqual(start_15 % 900, 0)
+        self.assertEqual(window_slug("HYPE", "15m", start_15).split("-")[2], "15m")
 
     def test_settled_outcome(self):
         client = GammaClient()

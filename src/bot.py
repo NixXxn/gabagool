@@ -347,6 +347,8 @@ class TradingBot:
         """One order, including a filled or cancelled one. None when the read fails."""
         if self.config.dry_run:
             return {"status": "live", "size_matched": "0"}
+        if str(order_id).startswith("dry_run_"):
+            return None
         try:
             return self.clob.get_order(order_id)
         except ApiError as e:

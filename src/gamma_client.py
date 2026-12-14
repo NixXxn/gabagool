@@ -89,7 +89,7 @@ class GammaClient(ThreadLocalSessionMixin):
 
     # Live Polymarket crypto up/down books, checked 2026-12-12.
     CRYPTO = ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE")
-    WINDOWS = {"5m": 300, "15m": 900, "1h": 3600}
+    WINDOWS = {"15m": 900, "1h": 3600}
     # 15m prefixes kept for the older single-window helpers.
     COIN_SLUGS = {coin: f"{coin.lower()}-updown-15m" for coin in CRYPTO}
     COIN_SLUGS["MSTR"] = "mstr-updown-15m"
@@ -166,7 +166,7 @@ class GammaClient(ThreadLocalSessionMixin):
         return None
 
     def get_window_market(self, coin: str, timeframe: str) -> Optional[Dict[str, Any]]:
-        """Active up/down book for this coin and window (5m, 15m, or 1h)."""
+        """Active up/down book for this coin and window (15m or 1h)."""
         coin = coin.upper()
         seconds = self.WINDOWS.get(timeframe)
         if coin not in self.CRYPTO or seconds is None:
@@ -337,7 +337,7 @@ class GammaClient(ThreadLocalSessionMixin):
         coins: List[str] = None,
         timeframes: List[str] = None,
     ) -> List[Market]:
-        """Active 5m, 15m, and 1h crypto books."""
+        """Active 15m and 1h crypto books."""
         if coins is None:
             coins = list(self.CRYPTO)
         if timeframes is None:
@@ -353,7 +353,7 @@ class GammaClient(ThreadLocalSessionMixin):
 
 
 def window_start(now: datetime, seconds: int) -> int:
-    """UTC window open. 5m/15m/1h books all use this unix floor."""
+    """UTC window open. 15m and 1h books use this unix floor."""
     ts = int(now.timestamp())
     return ts - (ts % seconds)
 

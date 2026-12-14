@@ -647,7 +647,7 @@ class Engine:
 
 
 def discover_markets(assets: Sequence[str], timeframes: Sequence[str] = None) -> list:
-    """Same 5m/15m/1h slugs, on the NEX host when the switch is on."""
+    """15m and 1h slugs, on the NEX host when the switch is on."""
     if not enabled():
         return []
     from .gamma_client import GammaClient
