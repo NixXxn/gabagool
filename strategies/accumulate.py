@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.signer import lot_amounts
 
 MIN_SHARES = 5.0
+# Marketable BUY orders (FOK/FAK) need at least $1 of maker USDC.
+MIN_BUY_USDC = Decimal("1")
 CLIP_SHARES = 5.0
 BIG_CLIP_SHARES = 10.0
 BIG_EDGE = 0.08
@@ -107,6 +109,14 @@ def _up(value: float) -> float:
     return float(Decimal(str(round(value, 6))).quantize(TICK, rounding=ROUND_UP))
 
 
+def min_buy_shares(price: float) -> float:
+    """Fewest shares a marketable BUY may send. 5 shares and at least $1."""
+    if price <= 0:
+        return float("inf")
+    dollars = float((MIN_BUY_USDC / Decimal(str(price))).quantize(TICK, rounding=ROUND_UP))
+    return max(MIN_SHARES, dollars)
+
+
 def _other(side: str) -> str:
     return "NO" if side == "YES" else "YES"
 
@@ -127,10 +137,14 @@ def plan_buy(
     fair = {"YES": fair_up, "NO": 1.0 - fair_up}
 
     def affordable(side: str, price: float, shares: float, budget: float) -> float:
+        """Shares we can take. Never under the CLOB's $1 / 5-share marketable floor."""
         if price <= 0:
             return 0.0
+        need = min_buy_shares(price)
+        shares = max(shares, need)
         shares = min(shares, depths.get(side, 0.0), budget / price)
-        return _down(shares) if shares + 1e-9 >= MIN_SHARES else 0.0
+        shares = _down(shares)
+        return shares if shares + 1e-9 >= need else 0.0
 
     # Pair buy: complete pairs at a locked-in profit.
     for side in ("YES", "NO"):
@@ -143,7 +157,8 @@ def plan_buy(
         if pair_cost > cfg.max_combined_cost + 1e-9:
             continue
         # Overshooting the deficit by up to a clip keeps the lot at the minimum.
-        want = max(MIN_SHARES, deficit)
+        need = min_buy_shares(ask)
+        want = max(need, deficit)
         if want - deficit > cfg.imbalance_cap:
             continue
         shares = affordable(side, ask, want, budget_left)
@@ -160,11 +175,15 @@ def plan_buy(
             edge = fair[side] - ask - fee_per_share(ask, rate)
             if edge < cfg.value_edge:
                 continue
-            clip = BIG_CLIP_SHARES if edge >= BIG_EDGE else CLIP_SHARES
+            need = min_buy_shares(ask)
+            clip = max(need, BIG_CLIP_SHARES if edge >= BIG_EDGE else CLIP_SHARES)
             mine, theirs = holding.shares(side), holding.shares(_other(side))
+            # The $1 floor can force a clip bigger than the imbalance cap at
+            # cheap asks; that is still a legal order, so it is allowed once.
             room = cfg.imbalance_cap - (mine - theirs)
-            clip = min(clip, room)
-            if clip + 1e-9 < MIN_SHARES:
+            if mine - theirs + need > max(cfg.imbalance_cap, need) + 1e-9:
+                continue
+            if room + 1e-9 < need and mine - theirs > 0:
                 continue
             shares = affordable(side, ask, clip, budget_left)
             if shares and (best is None or edge > best.edge):
@@ -181,7 +200,7 @@ def plan_buy(
             fee = fee_per_share(ask, rate)
             if ask > min(LATE_MAX_ASK, fair[side] - LATE_EDGE - fee) + 1e-9:
                 continue
-            shares = affordable(side, ask, CLIP_SHARES * 2, late_budget_left)
+            shares = affordable(side, ask, max(CLIP_SHARES * 2, min_buy_shares(ask)), late_budget_left)
             if shares:
                 return Plan("BUY", side, ask, shares, "late", fair[side] - ask - fee)
     return None
@@ -562,12 +581,18 @@ class Accumulator:
         return min(window_left, room), min(late_left, room)
 
     async def _buy(self, market: Any, plan: Plan, token: str, fair: float, book: Dict[str, Any], rate: float) -> bool:
+        need = min_buy_shares(plan.price)
+        want = max(plan.shares, need)
         try:
-            size_s, units, _ = lot_amounts(plan.price, plan.shares, "BUY")
+            size_s, units, _ = lot_amounts(plan.price, want, "BUY")
         except ValueError:
             return False
         shares = float(size_s)
-        if shares + 1e-9 < MIN_SHARES:
+        if shares + 1e-9 < need or shares * plan.price + 1e-9 < float(MIN_BUY_USDC):
+            self.logger.info(
+                "Skipping %s: $%.2f clip is under the $1 marketable minimum",
+                market.id[:16], shares * plan.price,
+            )
             return False
         cost = int(units) / 1_000_000 + shares * fee_per_share(plan.price, rate)
         self.logger.info(

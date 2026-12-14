@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from src.position_tracker import ArbitragePosition, PositionTracker
-from strategies.accumulate import AccumulateConfig, Holding, hedge_target, plan_buy, plan_sell
+from strategies.accumulate import (
+    AccumulateConfig, Holding, hedge_target, min_buy_shares, plan_buy, plan_sell,
+)
 from strategies.gabagool_strategy import GabagoolStrategy
 
 CFG = AccumulateConfig()
@@ -15,6 +17,17 @@ def test_value_buy_needs_the_edge():
     assert plan is not None and plan.side == "YES" and plan.reason == "value"
     assert plan.shares == 5.0
     assert plan_buy(0.58, {"YES": 0.55, "NO": 0.47}, DEEP, Holding(), 0.01, 600, 50, 5, CFG) is None
+
+
+def test_marketable_buys_meet_the_dollar_floor():
+    assert min_buy_shares(0.50) == 5.0
+    assert min_buy_shares(0.06) == 16.67
+    assert min_buy_shares(0.03) == 33.34
+    # 5 @ $0.06 is $0.30; the CLOB wants $1, so the clip grows.
+    plan = plan_buy(0.20, {"YES": 0.06, "NO": 0.90}, DEEP, Holding(), 0.01, 600, 50, 5, CFG)
+    assert plan is not None and plan.shares == 16.67 and plan.shares * plan.price >= 1.0 - 1e-9
+    # Budget under $1 cannot place the order at all.
+    assert plan_buy(0.20, {"YES": 0.06, "NO": 0.90}, DEEP, Holding(), 0.01, 600, 0.5, 5, CFG) is None
 
 
 def test_big_edge_buys_a_bigger_clip_and_lag_is_labelled():
