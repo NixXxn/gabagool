@@ -222,7 +222,7 @@ class TradingBot:
             price: Order price (0-1)
             size: Number of shares
             side: 'BUY' or 'SELL'
-            order_type: 'GTC', 'GTD', or 'FOK'
+            order_type: 'GTC', 'GTD', 'FOK', or 'FAK'
             expiration: Unix seconds as a string. Required for GTD, "0" otherwise.
             post_only: Rest as maker. The CLOB rejects the order if it would cross.
 

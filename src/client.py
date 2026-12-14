@@ -702,10 +702,11 @@ class ClobClient(ApiClient):
 
         Args:
             signed_order: Wire order from OrderSigner, signature inside "order"
-            order_type: Order type (GTC, GTD, FOK)
+            order_type: Order type (GTC, GTD, FOK, FAK)
                 - GTC: Good Till Cancelled
                 - GTD: Good Till Date
                 - FOK: Fill Or Kill
+                - FAK: Fill And Kill, walks the book down to the limit
 
         Returns:
             Response with order ID and status

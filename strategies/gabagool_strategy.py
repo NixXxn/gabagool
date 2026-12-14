@@ -66,6 +66,8 @@ CRYPTO_FEE_RATE = 0.01
 # Both legs as taker only when the book is this far under a dollar, fees included.
 BOTH_TAKER_RAW_MAX = 0.85
 BOTH_TAKER_NET_MAX = 0.90
+# A lone fill is sold once, walking every bid down to this price.
+FLATTEN_FLOOR = 0.25
 
 
 def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> float:
@@ -75,17 +77,28 @@ def side_budget(available: float, fraction: float = PAIR_BALANCE_FRACTION) -> fl
     return available * fraction / 2.0
 
 
+def _level(level: Any) -> Tuple[float, float]:
+    if isinstance(level, dict):
+        return float(level.get("price") or 0), float(level.get("size") or 0)
+    return float(level[0]), float(level[1])
+
+
 def ask_depth(book: Dict[str, Any], limit_price: float) -> float:
     """Shares offered at or below the price we are willing to pay."""
     total = 0.0
     for level in book.get("asks") or []:
-        if isinstance(level, dict):
-            price = float(level.get("price") or 0)
-            size = float(level.get("size") or 0)
-        else:
-            price = float(level[0])
-            size = float(level[1])
+        price, size = _level(level)
         if 0 < price <= limit_price + 1e-9:
+            total += size
+    return total
+
+
+def bid_depth(book: Dict[str, Any], floor: float) -> float:
+    """Shares bid at or above `floor`. That is the size a sell at `floor` can hit."""
+    total = 0.0
+    for level in book.get("bids") or []:
+        price, size = _level(level)
+        if price + 1e-9 >= floor > 0:
             total += size
     return total
 
@@ -271,7 +284,11 @@ def choose_maker(
         limit = maker_limit(ask, ceiling)
         if limit <= 0:
             continue
-        yes_price, no_price = (limit, other) if side == "YES" else (other, limit)
+        # One tick against the hedge must still clear the cap. The live
+        # fills were all at the ceiling, and the other ask was gone by the
+        # next look.
+        slacked = float((Decimal(str(other)) + TICK).quantize(TICK))
+        yes_price, no_price = (limit, slacked) if side == "YES" else (slacked, limit)
         taker_side = "NO" if side == "YES" else "YES"
         net = net_pair_cost(yes_price, no_price, rate, {taker_side})
         if not pair_prices_ok(
@@ -835,6 +852,13 @@ class GabagoolStrategy:
         if ask_depth(taker_book, other) < shares:
             self.logger.info("Skipping %s: taker ask is thinner than the order", market_id[:16])
             return False
+        maker_book = yes_book if side == "YES" else no_book
+        if bid_depth(maker_book, FLATTEN_FLOOR) + 1e-9 < shares:
+            self.logger.info(
+                "Skipping %s: bid at or above $%.2f is thinner than the order",
+                market_id[:16], FLATTEN_FLOOR,
+            )
+            return False
 
         _, maker_units, _ = lot_amounts(limit, shares, "BUY")
         _, taker_units, _ = lot_amounts(other, shares, "BUY")
@@ -1037,16 +1061,17 @@ class GabagoolStrategy:
                     except ValueError:
                         pass
         sold = await self._flatten(row["token_id"], lot)
-        if not sold:
-            return False
-        dealt = hedged + lot
-        self.db.maker_leg_hedged(row["market_id"], dealt)
+        dealt = hedged + (lot if sold else 0)
+        if dealt > hedged:
+            self.db.maker_leg_hedged(row["market_id"], dealt)
         if hedged < 0.01:
             maker_price = float(row["price"])
             other = maker_price
             yes_px, no_px = (maker_price, other) if row["side"] == "YES" else (other, maker_price)
             cost = lot * maker_price
-            self._record_failed(row["market_id"], yes_px, no_px, cost, cost, "taker missed, maker sold")
+            note = "taker missed, maker sold" if sold else "taker missed, flatten missed"
+            self._record_failed(row["market_id"], yes_px, no_px, cost, cost, note)
+        # One attempt. A missed sell used to be retried every scan while the bid collapsed.
         self.db.maker_leg_finish(row["market_id"])
         return False
 
@@ -1369,20 +1394,27 @@ class GabagoolStrategy:
         self.stats_tracker.update_trade_result(market_id, "failed", 0.0, notes)
 
     async def _flatten(self, token_id: str, shares: float) -> bool:
-        """Sell a leg that filled while its pair did not."""
+        """Sell a lone fill once, hitting every bid down to FLATTEN_FLOOR."""
         if shares < MIN_ORDER_SHARES:
             self.logger.error("Lone fill %.2f shares is below the sell minimum", shares)
             return False
-        bid = await asyncio.to_thread(self.bot.get_price, token_id, "SELL")
-        if bid <= 0:
-            self.logger.error("No bid to flatten token %s", token_id[:16])
+        book = await asyncio.to_thread(self.bot.get_order_book, token_id)
+        bid = best_bid(book)
+        if bid + 1e-9 < FLATTEN_FLOOR:
+            self.logger.error(
+                "Bid $%.4f is under the $%.2f floor, leaving %s",
+                bid, FLATTEN_FLOOR, token_id[:16],
+            )
             return False
-        self.logger.info("Flattening lone fill: SELL %.2f @ $%.4f", shares, bid)
+        self.logger.info(
+            "Flattening lone fill: SELL %.2f down to $%.2f (best bid $%.4f)",
+            shares, FLATTEN_FLOOR, bid,
+        )
         sold = await asyncio.to_thread(
-            self.bot.place_order, token_id, bid, shares, "SELL", "FOK"
+            self.bot.place_order, token_id, FLATTEN_FLOOR, shares, "SELL", "FAK"
         )
         if not sold:
-            self.logger.error("Flatten FOK missed for %s", token_id[:16])
+            self.logger.error("Flatten FAK missed for %s", token_id[:16])
             return False
         return True
 
