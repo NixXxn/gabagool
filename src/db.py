@@ -482,13 +482,30 @@ class TradingDatabase:
         resolves_at: float,
         slug: str,
     ) -> None:
-        """Remember a resting maker so a restart still hedges the fill."""
+        """Remember a resting maker so a restart still hedges the fill.
+
+        A finished quote for this market is replaced. An open one stays, so a
+        second save cannot wipe shares that are already hedged.
+        """
         self.conn.execute(
             """
             INSERT INTO maker_legs (
                 market_id, order_id, side, token_id, complement_token_id,
                 price, shares, hedged_shares, die_at, resolves_at, slug, status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'open')
+            ON CONFLICT(market_id) DO UPDATE SET
+                order_id = excluded.order_id,
+                side = excluded.side,
+                token_id = excluded.token_id,
+                complement_token_id = excluded.complement_token_id,
+                price = excluded.price,
+                shares = excluded.shares,
+                hedged_shares = 0,
+                die_at = excluded.die_at,
+                resolves_at = excluded.resolves_at,
+                slug = excluded.slug,
+                status = 'open'
+            WHERE maker_legs.status != 'open'
             """,
             (
                 market_id, order_id, side, token_id, complement_token_id,
@@ -506,7 +523,7 @@ class TradingDatabase:
         self.conn.commit()
 
     def maker_leg_finish(self, market_id: str) -> None:
-        """The maker is filled, cancelled, or expired. Do not quote it again here."""
+        """The maker is filled, cancelled, or expired and is no longer resting."""
         self.conn.execute(
             "UPDATE maker_legs SET status = 'done' WHERE market_id = ?",
             (market_id,),
