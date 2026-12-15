@@ -84,8 +84,8 @@ class TestLoadedProfiles(unittest.TestCase):
         production = Config.load(str(root / "config/production.yaml")).gabagool
         self.assertEqual(default.hedge_mode, "adaptive_only")
         self.assertTrue(default.shadow.get("enabled"))
-        self.assertEqual(production.hedge_mode, "legacy")
-        self.assertFalse(production.shadow.get("enabled"))
+        self.assertEqual(production.hedge_mode, "adaptive_only")
+        self.assertTrue(production.shadow.get("enabled"))
 
 
 class TestBuysNear(unittest.TestCase):

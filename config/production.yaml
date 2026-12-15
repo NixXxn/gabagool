@@ -97,15 +97,14 @@ gabagool:
   redeem_lost: true
   record_books: true
 
-  # Do not enable adaptive_only / shadow in production until explicitly approved.
-  hedge_mode: legacy
+  hedge_mode: adaptive_only
   adaptive_hedge:
     initial_pair: 0.95
     max_pair: 1.05
     max_quote_age_ms: 500
     block_add_while_unhedged: true
   shadow:
-    enabled: false
+    enabled: true
     strategies:
       - legacy
       - adaptive_best_90s
