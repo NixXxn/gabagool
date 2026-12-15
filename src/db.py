@@ -193,9 +193,11 @@ class TradingDatabase:
                 price REAL NOT NULL,
                 size REAL NOT NULL,
                 booked REAL DEFAULT 0,
-                resolves_at REAL DEFAULT 0
+                resolves_at REAL DEFAULT 0,
+                placed_at REAL DEFAULT 0
             )
         """)
+        self._ensure_column("acc_hedges", "placed_at", "REAL DEFAULT 0")
 
         # Losing tokens of resolved windows that still have to be redeemed for nothing.
         self.conn.execute("""
@@ -579,10 +581,13 @@ class TradingDatabase:
         self.conn.execute(
             """
             INSERT OR REPLACE INTO acc_hedges
-                (market_id, order_id, side, token_id, price, size, booked, resolves_at)
-            VALUES (:market_id, :order_id, :side, :token_id, :price, :size, :booked, :resolves_at)
+                (market_id, order_id, side, token_id, price, size, booked, resolves_at, placed_at)
+            VALUES (
+                :market_id, :order_id, :side, :token_id, :price, :size, :booked, :resolves_at,
+                :placed_at
+            )
             """,
-            row,
+            {**row, "placed_at": float(row.get("placed_at") or 0)},
         )
         self.conn.commit()
 

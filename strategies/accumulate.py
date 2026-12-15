@@ -3,9 +3,11 @@ Accumulate mode: buy both sides in small clips against a fair value.
 
 Every scan looks at one window at most once and takes at most one action:
 
-1. Stop: sell the unpaired shares of the heavier side once the model stops
-   favouring it or its mid is STOP_DROP under what was paid. The window
-   takes no new buys after that.
+1. Stop: sell the unpaired shares of the heavier side once their mid is
+   STOP_DROP under what was paid and the hedge has had STOP_MIN_AGE to
+   fill. The resting hedge is cancelled and confirmed dead before the
+   sell; a fill that sneaks in leaves the pair alone. The window takes
+   no new buys after a stop.
 2. Sell the excess of the heavier side when its bid is well above fair value.
 3. Pair buy: top up the lighter side while the pair (average cost of the
    other side plus this ask and fee) still costs under max_combined_cost.
@@ -59,16 +61,22 @@ HEDGE_MIN_LEFT = 20.0
 HEDGE_CANCEL_GAIN = 0.50
 HEDGE_CANCEL_FAIR = 0.85
 # An unfilled hedge almost always means the held side is losing: the hedge only
-# fills when the price moves our way. Unpaired shares are sold once the model
-# no longer favours them, or their mid is this far under the average cost.
-STOP_FAIR = 0.50
+# fills when the price moves our way. Unpaired shares are sold once their mid
+# is this far under the average cost. A fair-value flip alone is not enough:
+# the model jumped 20 cents in nine seconds on sol-1h and dumped a fresh entry.
 STOP_DROP = 0.08
-# The stop sells down to this far under the best bid, and the model trigger
-# needs a bid within this distance of fair value.
+# The stop sells down to this far under the best bid.
 STOP_SLIP = 0.03
 # Cheaper shares are underdog lots the $1 minimum forced on a pair buy; they
 # were never the favorite and have little left to lose.
 STOP_MIN_AVG = 0.20
+# Give the resting hedge time to fill (median fill ~17s, p90 ~97s today) before
+# any stop. Inside the last STOP_LATE_LEFT the age gate is skipped.
+STOP_MIN_AGE = 90.0
+STOP_LATE_LEFT = 45.0
+# After cancel, wait this long for a racing fill before selling the favorite.
+STOP_CANCEL_WAIT = 0.5
+STOP_CANCEL_POLLS = 3
 
 
 def fee_per_share(price: float, rate: float) -> float:
@@ -318,18 +326,17 @@ def stop_limit(bid: float, tick: Any = None) -> float:
 
 
 def plan_stop(
-    fair_up: Optional[float],
     bids: Dict[str, float],
     marks: Dict[str, float],
     bid_depths: Dict[str, float],
     holding: Holding,
     tick: Any = None,
 ) -> Optional[Plan]:
-    """Sell the unpaired shares of the heavier side once the trade has gone wrong.
+    """Sell the unpaired shares of the heavier side once the mid has dropped.
 
     `marks` is the mid of each side (the bid when there is no ask) and
-    `bid_depths` the size bid at stop_limit() or better. Pass fair_up=None
-    when the model is not trusted; the price trigger still works.
+    `bid_depths` the size bid at stop_limit() or better. The model is not
+    consulted: a fair-value flip without a book move dumped a live hedge.
     """
     for side in ("YES", "NO"):
         excess = holding.shares(side) - holding.shares(_other(side))
@@ -342,13 +349,7 @@ def plan_stop(
         if avg < STOP_MIN_AVG:
             continue
         mark = marks.get(side) or bid
-        dropped = mark <= avg - STOP_DROP + 1e-9
-        flipped = False
-        if fair_up is not None:
-            fair = fair_up if side == "YES" else 1.0 - fair_up
-            # A wide spread is no reason to dump: the bid has to be near the model's value.
-            flipped = fair < STOP_FAIR and bid + 1e-9 >= fair - STOP_SLIP
-        if not (dropped or flipped):
+        if mark > avg - STOP_DROP + 1e-9:
             continue
         shares = _down_shares(min(excess, bid_depths.get(side, 0.0)))
         if shares + 1e-9 < MIN_SHARES:
@@ -423,6 +424,8 @@ class Accumulator:
         self._hedge_done: set = set()
         # Windows that were stopped out: no hedge and no new buys there.
         self._stopped: set = set()
+        # First fill time per window; used when there is no resting hedge yet.
+        self._opened_at: Dict[str, float] = {}
         loader = getattr(self.s.db, "acc_hedges_open", None)
         try:
             for row in loader() if callable(loader) else []:
@@ -485,7 +488,7 @@ class Accumulator:
         trusted = fair_up is not None and (yes_mid is None or abs(fair_up - yes_mid) <= MAX_DISAGREE)
         # The stop runs before the model gates: a collapsed book is exactly
         # when the model is missing or far from the mid.
-        stopped = await self._stop_out(market, books, tokens, fair_up if trusted else None, tick)
+        stopped = await self._stop_out(market, books, tokens, tick, left)
         if stopped is not None:
             return stopped or hedged
 
@@ -539,36 +542,56 @@ class Accumulator:
             await self._sync_hedge(market, books, fair_up, left)
         return bought or hedged
 
-    def _stop_plan(
-        self, market: Any, books: Dict[str, Any], fair_up: Optional[float], tick: Any
-    ) -> Optional[Plan]:
+    def _stop_plan(self, market: Any, books: Dict[str, Any], tick: Any) -> Optional[Plan]:
         bids = {side: top_of_book(book)[0] for side, book in books.items()}
         marks = {side: mid_of(book) or bids[side] for side, book in books.items()}
         depths = {
             side: depth_at(books[side], "bids", stop_limit(bids[side], tick)) if bids[side] > 0 else 0.0
             for side in books
         }
-        return plan_stop(fair_up, bids, marks, depths, self.holding(market.id), tick=tick)
+        return plan_stop(bids, marks, depths, self.holding(market.id), tick=tick)
+
+    def _stop_age_ok(self, market_id: str, left: float) -> bool:
+        """False while the hedge (or the first fill) is still younger than STOP_MIN_AGE."""
+        if left <= STOP_LATE_LEFT:
+            return True
+        now = time.time()
+        row = self.hedges.get(market_id)
+        if row is not None:
+            placed = float(row.get("placed_at") or 0)
+            return placed > 0 and now - placed >= STOP_MIN_AGE
+        opened = float(self._opened_at.get(market_id) or 0)
+        # No fill yet, or the clock was lost across a restart: do not dump.
+        return opened > 0 and now - opened >= STOP_MIN_AGE
 
     async def _stop_out(
         self, market: Any, books: Dict[str, Any], tokens: Dict[str, str],
-        fair_up: Optional[float], tick: Any,
+        tick: Any, left: float,
     ) -> Optional[bool]:
         """Sell unpaired shares that have gone wrong. None when no stop applies."""
-        plan = self._stop_plan(market, books, fair_up, tick)
+        plan = self._stop_plan(market, books, tick)
         if plan is None:
+            return None
+        if market.id not in self._stopped and not self._stop_age_ok(market.id, left):
             return None
         if market.id not in self._stopped:
             self._stopped.add(market.id)
-            # Pull the hedge first: what it bought until now shrinks the excess.
-            await self._drop_hedge(market.id, "stop")
-            plan = self._stop_plan(market, books, fair_up, tick)
+            # Pull the hedge first and wait out a racing fill before selling.
+            await self._drop_hedge(market.id, "stop", confirm=True, books=books)
+            holding = self.holding(market.id)
+            # The cancel raced a fill: the window is paired, keep it.
+            if hedge_target(holding, self.cfg.max_combined_cost, tick=tick) is None:
+                if holding.shares("YES") > 0 and holding.shares("NO") > 0:
+                    self._stopped.discard(market.id)
+                    self.logger.info(
+                        "Stop aborted: hedge filled during cancel on %s",
+                        market.slug or market.id[:16],
+                    )
+                    return True
+            plan = self._stop_plan(market, books, tick)
             if plan is None:
                 return False
-        fair = None
-        if fair_up is not None:
-            fair = fair_up if plan.side == "YES" else 1.0 - fair_up
-        return await self._sell(market, plan, tokens[plan.side], fair, books[plan.side])
+        return await self._sell(market, plan, tokens[plan.side], None, books[plan.side])
 
     async def _sync_hedge(self, market: Any, books: Dict[str, Any], fair_up: Optional[float], left: float) -> bool:
         """Keep one resting limit on the lighter side sized to the unpaired shares.
@@ -665,6 +688,7 @@ class Accumulator:
             "market_id": market.id, "order_id": order_id, "side": side, "token_id": token,
             "price": price, "size": size, "booked": 0.0,
             "resolves_at": end.timestamp() if end is not None else 0.0,
+            "placed_at": time.time(),
         }
         self.hedges[market.id] = row
         self._db("acc_hedge_save", row)
@@ -783,14 +807,27 @@ class Accumulator:
             self._db("acc_hedge_clear", row["market_id"])
         return filled
 
-    async def _drop_hedge(self, market_id: str, reason: str) -> None:
+    async def _drop_hedge(
+        self, market_id: str, reason: str, confirm: bool = False, books: Optional[Dict[str, Any]] = None,
+    ) -> None:
         row = self.hedges.get(market_id)
         if row is None:
             return
         order_id = str(row["order_id"])
         if not order_id.startswith("dry_run_"):
             await asyncio.to_thread(self.s.bot.cancel_order, order_id)
-            await self._book_hedge_fills(row)
+        # A cancel can race a fill. Book what matched, and on a stop keep
+        # watching the order for a beat so a late match is not orphaned.
+        await self._book_hedge_fills(row, books)
+        if confirm and not order_id.startswith("dry_run_"):
+            for _ in range(STOP_CANCEL_POLLS):
+                await asyncio.sleep(STOP_CANCEL_WAIT)
+                self.hedges[market_id] = row
+                await self._book_hedge_fills(row, books)
+        elif confirm and order_id.startswith("dry_run_"):
+            # Dry-run has no cancel race; one more book pass is enough for tests.
+            self.hedges[market_id] = row
+            await self._book_hedge_fills(row, books)
         self.hedges.pop(market_id, None)
         self._db("acc_hedge_clear", market_id)
         self.logger.info("Hedge limit cancelled (%s) on %s", reason, market_id[:16])
@@ -863,6 +900,7 @@ class Accumulator:
             resolves_at=market.end_date,
             slug=market.slug or "",
         )
+        self._opened_at.setdefault(market.id, time.time())
         order_id = str(result.get("orderID") or result.get("id") or "")
         self.s.db.save_trade(market.id, plan.side, shares, plan.price, cost, order_id)
         position = self.s.position_tracker.get_position(market.id)
