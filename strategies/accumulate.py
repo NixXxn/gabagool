@@ -30,6 +30,11 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.signer import lot_amounts
+from strategies.adaptive_hedge import (
+    AdaptiveHedgeConfig,
+    plan_rest_or_take,
+    quote_fresh,
+)
 
 MIN_SHARES = 5.0
 # Marketable BUY orders (FOK/FAK) need at least $1 of maker USDC.
@@ -410,11 +415,25 @@ def sell_fill_price(book: Dict[str, Any], shares: float, limit: float) -> float:
 class Accumulator:
     """Runs accumulate mode for GabagoolStrategy, sharing its bot, tracker, and db."""
 
-    def __init__(self, strategy: Any, cfg: AccumulateConfig, window_fraction: float, late_fraction: float):
+    def __init__(
+        self,
+        strategy: Any,
+        cfg: AccumulateConfig,
+        window_fraction: float,
+        late_fraction: float,
+        hedge_mode: str = "legacy",
+        adaptive: Optional[AdaptiveHedgeConfig] = None,
+        book_feed: Any = None,
+        shadow: Any = None,
+    ):
         self.s = strategy
         self.cfg = cfg
         self.window_fraction = window_fraction
         self.late_fraction = late_fraction
+        self.hedge_mode = str(hedge_mode or "legacy").lower()
+        self.adaptive = adaptive or AdaptiveHedgeConfig()
+        self.book_feed = book_feed
+        self.shadow = shadow
         self.logger = logging.getLogger("accumulate")
         self.markets: Dict[str, Any] = {}
         self._caps: Dict[str, Tuple[float, float]] = {}
@@ -426,13 +445,42 @@ class Accumulator:
         self._stopped: set = set()
         # First fill time per window; used when there is no resting hedge yet.
         self._opened_at: Dict[str, float] = {}
+        # Last adaptive rest price per market (stale quotes must not relax).
+        self._adaptive_rest_price: Dict[str, float] = {}
         loader = getattr(self.s.db, "acc_hedges_open", None)
         try:
             for row in loader() if callable(loader) else []:
                 self.hedges[str(row["market_id"])] = dict(row)
+                self._adaptive_rest_price[str(row["market_id"])] = float(row.get("price") or 0)
         except Exception:
             self.hedges = {}
         self._no_fair_noted = False
+
+    @property
+    def adaptive_only(self) -> bool:
+        return self.hedge_mode == "adaptive_only"
+
+    def _is_unhedged(self, holding: Holding) -> bool:
+        for heavy in ("YES", "NO"):
+            if holding.shares(heavy) - holding.shares(_other(heavy)) + 1e-9 >= MIN_SHARES:
+                return True
+        return False
+
+    def _hedge_age(self, market_id: str) -> float:
+        now = time.time()
+        row = self.hedges.get(market_id)
+        if row is not None:
+            placed = float(row.get("placed_at") or 0)
+            if placed > 0:
+                return max(0.0, now - placed)
+        opened = float(self._opened_at.get(market_id) or 0)
+        return max(0.0, now - opened) if opened > 0 else 0.0
+
+    def _subscribe_books(self, market: Any) -> None:
+        feed = self.book_feed
+        if feed is None:
+            return
+        feed.subscribe([market.yes_token_id, market.no_token_id])
 
     def holding(self, market_id: str) -> Holding:
         pos = self.s.position_tracker.get_position(market_id)
@@ -482,15 +530,16 @@ class Accumulator:
         books = {"YES": yes_book, "NO": no_book}
         tokens = {"YES": market.yes_token_id, "NO": market.no_token_id}
         tick = market_tick(market)
+        self._subscribe_books(market)
         hedged = await self._sync_hedge(market, books, fair_up, left)
 
         yes_mid = mid_of(yes_book)
         trusted = fair_up is not None and (yes_mid is None or abs(fair_up - yes_mid) <= MAX_DISAGREE)
-        # The stop runs before the model gates: a collapsed book is exactly
-        # when the model is missing or far from the mid.
-        stopped = await self._stop_out(market, books, tokens, tick, left)
-        if stopped is not None:
-            return stopped or hedged
+        # Legacy stop: mid-drop after STOP_MIN_AGE. adaptive_only has no fixed stop.
+        if not self.adaptive_only:
+            stopped = await self._stop_out(market, books, tokens, tick, left)
+            if stopped is not None:
+                return stopped or hedged
 
         if fair_up is None:
             if not self._no_fair_noted:
@@ -524,6 +573,12 @@ class Accumulator:
             return sold or hedged
 
         if not allow_new or market.id in self._stopped or not self._room_for_new_window(market.id):
+            return hedged
+        if (
+            self.adaptive_only
+            and self.adaptive.block_add_while_unhedged
+            and self._is_unhedged(holding)
+        ):
             return hedged
         rate = self.s.fee_rate(market.slug or "")
         asks = {side: tops[side][2] for side in books}
@@ -598,6 +653,8 @@ class Accumulator:
 
         Returns True when the limit bought something since the last scan.
         """
+        if self.adaptive_only:
+            return await self._sync_hedge_adaptive(market, books, fair_up, left)
         row = self.hedges.get(market.id)
         filled = False
         if row is not None:
@@ -697,6 +754,158 @@ class Accumulator:
             side, size, price, self.cfg.max_combined_cost, market.slug or market.id[:16],
         )
         return filled
+
+    async def _sync_hedge_adaptive(
+        self, market: Any, books: Dict[str, Any], fair_up: Optional[float], left: float
+    ) -> bool:
+        """adaptive_only: pair-cost ladder, rest/take, no emergency, no fixed stop."""
+        row = self.hedges.get(market.id)
+        filled = False
+        if row is not None:
+            filled = await self._book_hedge_fills(row, books)
+            row = self.hedges.get(market.id)
+        holding = self.holding(market.id)
+        tick = market_tick(market)
+        if market.id in self._stopped or market.id in self._hedge_done:
+            if row is not None:
+                await self._drop_hedge(market.id, "stop" if market.id in self._stopped else "kept one-sided")
+            return filled
+        # Cancel when the heavy side has already run (same as legacy).
+        unpaired = None
+        for heavy in ("YES", "NO"):
+            excess = holding.shares(heavy) - holding.shares(_other(heavy))
+            if excess + 1e-9 >= MIN_SHARES:
+                unpaired = (heavy, excess, holding.avg(heavy))
+                break
+        if row is not None and unpaired is not None:
+            heavy = unpaired[0]
+            if self._heavy_ran(holding, heavy, books.get(heavy) or {}, fair_up):
+                self._hedge_done.add(market.id)
+                await self._drop_hedge(
+                    market.id, f"{heavy} up 50% or fair >= {HEDGE_CANCEL_FAIR:.2f}"
+                )
+                return filled
+        if unpaired is None or left < HEDGE_MIN_LEFT:
+            if row is not None and unpaired is None:
+                await self._drop_hedge(market.id, "paired")
+            return filled
+
+        heavy, shares, avg = unpaired
+        light = _other(heavy)
+        age = self._hedge_age(market.id)
+        timeframe = getattr(market, "timeframe", "") or "15m"
+        token = market.yes_token_id if light == "YES" else market.no_token_id
+
+        underdog, recv_ts = self._fresh_book(light, token, books)
+        books = dict(books)
+        books[light] = underdog
+        fresh = quote_fresh(recv_ts, time.time(), self.adaptive.max_quote_age_ms)
+
+        plan = plan_rest_or_take(
+            heavy, shares, avg, age, timeframe, "adaptive_only", underdog, self.adaptive,
+            tick=float(tick),
+        )
+        if plan is None:
+            return filled
+
+        prior = float(self._adaptive_rest_price.get(market.id) or (row or {}).get("price") or 0)
+        # Take and ladder raises need a fresh WS quote. First rest may use REST.
+        if plan.action == "take":
+            if not fresh:
+                return filled
+            if row is not None:
+                await self._drop_hedge(market.id, "adaptive take")
+            took = await self._take_hedge(market, light, token, plan.price, plan.shares, books)
+            if took:
+                self._adaptive_rest_price.pop(market.id, None)
+            return took or filled
+
+        price = plan.price
+        if prior > 0 and price + 1e-9 > prior and not fresh:
+            # Stale: keep the prior resting order; do not relax the limit.
+            return filled
+        remaining = float(row["size"]) - float(row["booked"] or 0) if row else 0.0
+        same = (
+            row is not None
+            and row["side"] == light
+            and abs(float(row["price"]) - price) < 0.005
+            and abs(plan.shares - remaining) < 1.0
+        )
+        if same:
+            return filled
+        if row is not None:
+            await self._drop_hedge(market.id, "adaptive size or price changed")
+
+        ask = top_of_book(underdog)[2]
+        bid = top_of_book(underdog)[0]
+        if 0 < ask <= price:
+            if not fresh:
+                # Crossing take needs a fresh quote; fall through to rest at limit.
+                pass
+            else:
+                took = await self._take_hedge(market, light, token, ask, plan.shares, books)
+                if took:
+                    self._adaptive_rest_price.pop(market.id, None)
+                return took or filled
+        if bid > 0:
+            join = _down_price(min(price, bid + float(tick)), tick)
+            if join >= float(tick) and (ask <= 0 or join < ask):
+                price = join
+            else:
+                price = _down_price(price, tick)
+        else:
+            price = _down_price(price, tick)
+        try:
+            size_s, _, _ = lot_amounts(price, plan.shares, "BUY")
+        except ValueError:
+            return filled
+        size = float(size_s)
+        if size + 1e-9 < MIN_SHARES:
+            return filled
+        placed = await asyncio.to_thread(
+            self.s.bot.place_order, token, price, size, "BUY", "GTC", "0", True,
+        )
+        if not placed:
+            error = str(getattr(self.s.bot, "last_order_error", "") or "")
+            self.logger.info(
+                "Adaptive hedge rejected on %s%s",
+                market.slug or market.id[:16],
+                f": {error[:120]}" if error else "",
+            )
+            return filled
+        order_id = str(placed.get("orderID") or placed.get("id") or "")
+        if not order_id:
+            return filled
+        end = market.end_date
+        if end is not None and end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        row = {
+            "market_id": market.id, "order_id": order_id, "side": light, "token_id": token,
+            "price": price, "size": size, "booked": 0.0,
+            "resolves_at": end.timestamp() if end is not None else 0.0,
+            "placed_at": time.time(),
+        }
+        self.hedges[market.id] = row
+        self._adaptive_rest_price[market.id] = price
+        self._db("acc_hedge_save", row)
+        self.logger.info(
+            "Adaptive hedge %s %.2f @ $%.2f (pair <= $%.2f age %.0fs) | %s",
+            light, size, price, plan.pair_cap, age, market.slug or market.id[:16],
+        )
+        return filled
+
+    def _fresh_book(
+        self, side: str, token: str, books: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Optional[float]]:
+        """Prefer the market WS book when present; fall back to the scan REST book."""
+        feed = self.book_feed
+        if feed is not None:
+            snap, ts = feed.book(token)
+            if snap is not None:
+                return snap, ts
+        book = books.get(side) or {}
+        # REST snapshot age is unknown; treat as stale for raise/take gates.
+        return book, None
 
     async def _take_hedge(
         self, market: Any, side: str, token: str, ask: float, shares: float, books: Dict[str, Any]
@@ -916,7 +1125,29 @@ class Accumulator:
                 notes=f"accumulate {plan.reason}",
             )
         self._ledger(market, plan.side, token, "BUY", plan.reason, plan.price, shares, fair, mid_of(book))
+        self._notify_shadow(market, plan.side, shares, plan.price, plan.reason)
         return True
+
+    def _notify_shadow(
+        self, market: Any, side: str, shares: float, price: float, reason: str
+    ) -> None:
+        shadow = self.shadow
+        if shadow is None:
+            return
+        try:
+            shadow.on_live_fill(
+                market.id,
+                side,
+                shares,
+                price,
+                reason,
+                slug=market.slug or "",
+                timeframe=getattr(market, "timeframe", "") or "15m",
+                yes_token=market.yes_token_id,
+                no_token=market.no_token_id,
+            )
+        except Exception as exc:
+            self.logger.debug("Shadow fill notify failed: %s", exc)
 
     async def _sell(
         self, market: Any, plan: Plan, token: str, fair: Optional[float], book: Dict[str, Any]

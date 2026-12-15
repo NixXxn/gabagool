@@ -202,11 +202,12 @@ class StatsTracker:
         pending = [t for t in self.trades if t.result == "pending"]
 
         win_rate = len(successful) / len(completed) if completed else 0.0
-        avg_profit = (
-            sum(t.actual_profit for t in successful) / len(successful)
-            if successful else 0.0
-        )
-        total_profit = sum(t.actual_profit for t in successful)
+        # Net over every settled row (wins and losses). Counting only "success"
+        # dropped losing markets from STATUS and inflated cumulative P/L.
+        profits = [t.actual_profit for t in completed]
+        total_profit = sum(profits)
+        total_loss = sum(p for p in profits if p < 0)
+        avg_profit = (total_profit / len(completed)) if completed else 0.0
         avg_margin = (
             sum(t.profit_margin for t in self.trades) / len(self.trades)
             if self.trades else 0.0
@@ -223,6 +224,8 @@ class StatsTracker:
             "win_rate": win_rate,
             "avg_profit": avg_profit,
             "total_profit": total_profit,
+            "total_loss": total_loss,
+            "net_profit": total_profit,
             "avg_margin": avg_margin,
             "total_volume": total_volume,
             "last_updated": datetime.now().isoformat()

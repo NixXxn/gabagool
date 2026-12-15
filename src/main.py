@@ -66,6 +66,9 @@ from src.payout import PayoutService
 from src.spot_feed import SpotFeed
 from src.book_recorder import BookRecorder
 from src.merger import PairMerger
+from src.market_book_feed import MarketBookFeed
+from src.shadow import ShadowEngine, ShadowStore, shadow_status_lines
+from strategies.adaptive_hedge import AdaptiveHedgeConfig, SHADOW_MODES
 
 # Strategy
 from strategies.gabagool_strategy import GabagoolStrategy
@@ -260,6 +263,8 @@ class GabagoolBot:
         self.payout: Optional[PayoutService] = None
         # Redeems the losing shares of resolved windows; shares the merger's relayer.
         self.redeemer: Optional[PairMerger] = None
+        self.book_feed: Optional[MarketBookFeed] = None
+        self.shadow: Optional[ShadowEngine] = None
 
         # State
         self.consecutive_failures = 0
@@ -334,6 +339,9 @@ class GabagoolBot:
                 "late_favorite": g.late_favorite,
                 "late_budget_fraction": g.late_budget_fraction,
                 "merge_pairs": g.merge_pairs,
+                "hedge_mode": getattr(g, "hedge_mode", "legacy"),
+                "adaptive_hedge": getattr(g, "adaptive_hedge", None) or {},
+                "shadow": getattr(g, "shadow", None) or {},
             }
             spot_feed = None
             if g.spot_feed:
@@ -346,6 +354,38 @@ class GabagoolBot:
             if g.merge_pairs or g.redeem_lost:
                 merger = PairMerger(self.bot, dry_run=self.dry_run, db=self.db)
             self.redeemer = merger if g.redeem_lost else None
+
+            # Market WS for adaptive hedge freshness + shadow (shared feed).
+            need_books = (
+                str(getattr(g, "hedge_mode", "legacy")).lower() == "adaptive_only"
+                or bool((getattr(g, "shadow", None) or {}).get("enabled"))
+            )
+            if need_books:
+                self.book_feed = MarketBookFeed()
+                self.book_feed.start()
+                self.logger.info("  [OK] MarketBookFeed")
+
+            shadow_cfg = getattr(g, "shadow", None) or {}
+            if shadow_cfg.get("enabled"):
+                ah = getattr(g, "adaptive_hedge", None) or {}
+                adaptive = AdaptiveHedgeConfig(
+                    initial_pair=float(ah.get("initial_pair", 0.95)),
+                    max_pair=float(ah.get("max_pair", 1.05)),
+                    max_quote_age_ms=float(ah.get("max_quote_age_ms", 500)),
+                    block_add_while_unhedged=bool(ah.get("block_add_while_unhedged", True)),
+                )
+                modes = [
+                    m for m in (shadow_cfg.get("strategies") or list(SHADOW_MODES))
+                    if m in SHADOW_MODES
+                ]
+                store = ShadowStore(
+                    str(PROJECT_ROOT / self.config.data_dir / "shadow.db")
+                )
+                self.shadow = ShadowEngine(
+                    store, self.book_feed, strategies=modes, cfg=adaptive,
+                )
+                self.logger.info("  [OK] ShadowEngine (%s)", ",".join(modes))
+
             self.strategy = GabagoolStrategy(
                 bot=self.bot,
                 config=strategy_config,
@@ -356,6 +396,8 @@ class GabagoolBot:
                 spot_feed=spot_feed,
                 recorder=recorder,
                 merger=merger if g.merge_pairs else None,
+                book_feed=self.book_feed,
+                shadow=self.shadow,
             )
             self.logger.info("  [OK] GabagoolStrategy")
 
@@ -440,6 +482,11 @@ class GabagoolBot:
                 "success" if profit >= 0 else "failed",
                 profit,
             )
+            if self.shadow is not None:
+                try:
+                    self.shadow.settle(pos.market_id, winner, yes_px, no_px)
+                except Exception as exc:
+                    self.logger.debug("Shadow settle failed: %s", exc)
             self.logger.info(
                 "Closed %s | %s won | profit $%.2f",
                 label, winner, profit,
@@ -617,6 +664,13 @@ class GabagoolBot:
             "  Profit: $%.2f",
             stats_summary["total_profit"]
         )
+        self.logger.info(
+            "  Hedge mode: %s",
+            getattr(self.config.gabagool, "hedge_mode", "legacy"),
+        )
+        if self.shadow is not None:
+            for line in shadow_status_lines(self.shadow.summary()):
+                self.logger.info(line)
         open_positions = self.position_tracker.open_positions()
         if not open_positions:
             self.logger.info("  open: none")
@@ -645,6 +699,17 @@ class GabagoolBot:
         if self.position_tracker and self.db:
             for pos in self.position_tracker.active_positions.values():
                 self.db.save_position(pos)
+
+        if self.book_feed is not None:
+            try:
+                self.book_feed.stop()
+            except Exception:
+                pass
+        if self.shadow is not None:
+            try:
+                self.shadow.store.close()
+            except Exception:
+                pass
 
         # Close database
         if self.db:

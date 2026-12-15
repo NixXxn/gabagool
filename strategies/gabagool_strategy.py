@@ -454,6 +454,9 @@ class StrategyConfig:
     late_favorite: bool = True
     late_budget_fraction: float = 0.05
     merge_pairs: bool = True
+    hedge_mode: str = "legacy"
+    adaptive_hedge: Optional[Dict[str, Any]] = None
+    shadow: Optional[Dict[str, Any]] = None
 
 
 # A maker bid has to sit this far under the side's fair value.
@@ -485,6 +488,8 @@ class GabagoolStrategy:
         spot_feed: Any = None,
         recorder: Any = None,
         merger: Any = None,
+        book_feed: Any = None,
+        shadow: Any = None,
     ):
         """
         Initialize gabagool strategy.
@@ -528,11 +533,24 @@ class GabagoolStrategy:
             late_favorite=bool(config.get("late_favorite", True)),
             late_budget_fraction=float(config.get("late_budget_fraction", 0.05)),
             merge_pairs=bool(config.get("merge_pairs", True)),
+            hedge_mode=str(config.get("hedge_mode", "legacy") or "legacy").lower(),
+            adaptive_hedge=config.get("adaptive_hedge"),
+            shadow=config.get("shadow"),
         )
         self.spot_feed = spot_feed
         self.recorder = recorder
         self.merger = merger if self.config.merge_pairs else None
+        self.book_feed = book_feed
+        self.shadow = shadow
         self._markets: Dict[str, Market] = {}
+        from strategies.adaptive_hedge import AdaptiveHedgeConfig
+        ah = self.config.adaptive_hedge or {}
+        adaptive_cfg = AdaptiveHedgeConfig(
+            initial_pair=float(ah.get("initial_pair", 0.95)),
+            max_pair=float(ah.get("max_pair", 1.05)),
+            max_quote_age_ms=float(ah.get("max_quote_age_ms", 500)),
+            block_add_while_unhedged=bool(ah.get("block_add_while_unhedged", True)),
+        )
         self.accumulator = Accumulator(
             self,
             AccumulateConfig(
@@ -544,13 +562,19 @@ class GabagoolStrategy:
             ),
             self.config.window_budget_fraction,
             self.config.late_budget_fraction,
+            hedge_mode=self.config.hedge_mode,
+            adaptive=adaptive_cfg,
+            book_feed=book_feed,
+            shadow=shadow,
         )
 
         self.logger.info(
-            "Entry mode %s | fair value %s | merge %s",
+            "Entry mode %s | hedge %s | fair value %s | merge %s | shadow %s",
             self.config.entry_mode,
+            self.config.hedge_mode,
             "on" if spot_feed is not None else "off",
             "on" if self.merger is not None and not self._dry() else "off",
+            "on" if shadow is not None else "off",
         )
         self.logger.info(
             "GabagoolStrategy initialized | %s | windows %s | YES=%.2f NO=%.2f | pair cap %.0f%% of balance",
@@ -657,6 +681,11 @@ class GabagoolStrategy:
             await self.accumulator.sweep_hedges()
         except Exception as e:
             self.logger.error("Hedge sweep failed: %s", e)
+        try:
+            if self.shadow is not None:
+                await asyncio.to_thread(self.shadow.tick)
+        except Exception as e:
+            self.logger.debug("Shadow tick failed: %s", e)
         try:
             await self.accumulator.markouts()
         except Exception as e:

@@ -36,3 +36,16 @@ class TestSettleAllRows(unittest.TestCase):
         summary = self.stats.get_performance_summary()
         self.assertEqual(summary["failed_trades"], 1)
         self.assertEqual(summary["successful_trades"], 0)
+
+    def test_total_profit_includes_losses(self):
+        self.stats.record_trade("win", 0.40, 0.50, 0.10, trade_size=5.0)
+        self.stats.update_trade_result("win", "success", 0.50)
+        self.stats.record_trade("loss", 0.50, 0.0, 0.0, trade_size=5.0)
+        self.stats.update_trade_result("loss", "failed", -2.50)
+        summary = self.stats.get_performance_summary()
+        self.assertEqual(summary["successful_trades"], 1)
+        self.assertEqual(summary["failed_trades"], 1)
+        self.assertEqual(summary["total_profit"], -2.0)
+        self.assertEqual(summary["total_loss"], -2.50)
+        self.assertEqual(summary["net_profit"], -2.0)
+        self.assertEqual(summary["avg_profit"], -1.0)

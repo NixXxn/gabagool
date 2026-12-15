@@ -173,6 +173,26 @@ class GabagoolConfig:
     redeem_lost: bool = True
     record_books: bool = True
 
+    # Live hedge: "legacy" (fixed 0.96 + mid stop) or "adaptive_only" (ladder).
+    # Production stays on legacy until explicitly approved.
+    hedge_mode: str = "legacy"
+    adaptive_hedge: Dict[str, Any] = field(default_factory=lambda: {
+        "initial_pair": 0.95,
+        "max_pair": 1.05,
+        "max_quote_age_ms": 500,
+        "block_add_while_unhedged": True,
+    })
+    # Counterfactual shadows (never place live orders). Off in production by default.
+    shadow: Dict[str, Any] = field(default_factory=lambda: {
+        "enabled": False,
+        "strategies": [
+            "legacy",
+            "adaptive_best_90s",
+            "adaptive_best_120s",
+            "duration_adaptive_no_stop",
+        ],
+    })
+
 
 @dataclass
 class Config:
@@ -292,6 +312,9 @@ class Config:
                 merge_pairs=g.get("merge_pairs", config.gabagool.merge_pairs),
                 redeem_lost=g.get("redeem_lost", config.gabagool.redeem_lost),
                 record_books=g.get("record_books", config.gabagool.record_books),
+                hedge_mode=str(g.get("hedge_mode", config.gabagool.hedge_mode) or "legacy").lower(),
+                adaptive_hedge=g.get("adaptive_hedge", config.gabagool.adaptive_hedge) or config.gabagool.adaptive_hedge,
+                shadow=g.get("shadow", config.gabagool.shadow) or config.gabagool.shadow,
             )
 
         # Paths
