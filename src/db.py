@@ -197,6 +197,18 @@ class TradingDatabase:
             )
         """)
 
+        # Losing tokens of resolved windows that still have to be redeemed for nothing.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS redeems (
+                token_id TEXT PRIMARY KEY,
+                slug TEXT DEFAULT '',
+                condition_id TEXT NOT NULL,
+                outcome_index INTEGER NOT NULL,
+                due REAL DEFAULT 0,
+                tries INTEGER DEFAULT 0
+            )
+        """)
+
         # Every fill with the fair value at that moment and the mid after it.
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS ledger (
@@ -580,6 +592,24 @@ class TradingDatabase:
 
     def acc_hedges_open(self) -> list:
         return [dict(row) for row in self.conn.execute("SELECT * FROM acc_hedges").fetchall()]
+
+    def redeem_save(self, row: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO redeems
+                (token_id, slug, condition_id, outcome_index, due, tries)
+            VALUES (:token_id, :slug, :condition_id, :outcome_index, :due, :tries)
+            """,
+            row,
+        )
+        self.conn.commit()
+
+    def redeem_clear(self, token_id: str) -> None:
+        self.conn.execute("DELETE FROM redeems WHERE token_id = ?", (token_id,))
+        self.conn.commit()
+
+    def redeems_open(self) -> list:
+        return [dict(row) for row in self.conn.execute("SELECT * FROM redeems").fetchall()]
 
     def ledger_add(
         self,

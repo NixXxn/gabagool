@@ -93,6 +93,8 @@ gabagool:
   late_budget_fraction: 0.05
   # Needs POLY_RELAYER_API_KEY or the POLY_BUILDER_* keys; otherwise pairs settle.
   merge_pairs: true
+  # Redeems the losing shares of resolved windows so they leave the portfolio. Same keys.
+  redeem_lost: true
   record_books: true
 
 # =============================================================================

@@ -10,6 +10,12 @@ approval for the position contract, then the merge. Polymarket V2 books
 (`version: "v2"`) merge through the Router with a 31-byte condition id;
 older CTF books go through the CtfCollateralAdapter with pUSD collateral.
 
+Losing shares of a resolved window stay in the wallet as "Lost" positions
+until they are redeemed for nothing. Polymarket pays winners out by itself;
+the losers are queued here and burned in batches of ten through the same
+relayer, the way the Polymarket UI does it: Router.redeem(condition,
+outcome index, amount), Up being outcome 0 and Down outcome 1.
+
 The relayer needs either POLY_RELAYER_API_KEY (and optionally
 POLY_RELAYER_API_KEY_ADDRESS, default the signer) or the builder key,
 secret, and passphrase. Without them merging is off and pairs settle.
@@ -43,6 +49,16 @@ CTF_ADAPTER = to_checksum_address("0xAdA100Db00Ca00073811820692005400218FcE1f")
 NEG_RISK_CTF_ADAPTER = to_checksum_address("0xadA2005600Dec949baf300f4C6120000bDB6eAab")
 SHARE_UNITS = Decimal(10**6)
 MIN_MERGE_SHARES = 5.0
+# Lost positions go out ten per relayer transaction, like the Polymarket UI.
+REDEEM_BATCH = 10
+# The condition has to be resolved on-chain before its shares can be redeemed.
+REDEEM_SETTLE_WAIT = 120.0
+# A queue shorter than one batch still goes out after this long.
+REDEEM_MAX_WAIT = 1800.0
+REDEEM_TRIES = 3
+REDEEM_POLL_EVERY = 15.0
+# The balance lookups of one batch may hold the scan loop this long at most.
+REDEEM_LOOKUP_BUDGET = 8.0
 
 CONFIRMED = {"STATE_CONFIRMED", "CONFIRMED"}
 FAILED = {"STATE_FAILED", "STATE_INVALID", "FAILED", "INVALID"}
@@ -110,6 +126,16 @@ def merge_call(condition_id: str, units: int, version: str, neg_risk: bool = Fal
     return {"target": target, "ledger": CONDITIONAL_TOKENS, "data": _hex(data)}
 
 
+def redeem_call(condition_id: str, outcome_index: int, units: int) -> Dict[str, str]:
+    """Router call that burns `units` of one outcome of a resolved V2 condition."""
+    selector = keccak(text="redeem(bytes31,uint256,uint256)")[:4]
+    data = selector + abi_encode(
+        ["bytes31", "uint256", "uint256"],
+        [condition_bytes31(condition_id), int(outcome_index), int(units)],
+    )
+    return {"target": ROUTER, "value": "0", "data": _hex(data)}
+
+
 def sign_wallet_batch(
     wallet, chain_id: int, deposit_wallet: str, nonce: int, deadline: int, calls: List[Dict[str, str]]
 ) -> str:
@@ -152,14 +178,27 @@ def _tx_view(payload: Any) -> Dict[str, Any]:
 class PairMerger:
     """Submits merges and tracks them until the relayer confirms."""
 
-    def __init__(self, bot, dry_run: bool = False):
+    def __init__(self, bot, dry_run: bool = False, db=None):
         self.bot = bot
         self.dry_run = dry_run
+        self.db = db
         self.logger = logging.getLogger("merger")
         self.pending: Dict[str, Dict[str, Any]] = {}
         self._warned = False
         self._quota_until = 0.0
         self._quota_logged = False
+        # Losing tokens waiting to be redeemed, by token id, and the batch in flight.
+        self.redeems: Dict[str, Dict[str, Any]] = {}
+        self.redeem_pending: Optional[Dict[str, Any]] = None
+        self._redeem_polled = 0.0
+        self._redeem_retry_at = 0.0
+        self._journal: List[tuple] = []
+        loader = getattr(db, "redeems_open", None)
+        try:
+            for row in loader() if callable(loader) else []:
+                self.redeems[str(row["token_id"])] = dict(row)
+        except Exception as exc:
+            self.logger.debug("Could not load the redeem queue: %s", exc)
 
     def ready(self) -> bool:
         if self.dry_run:
@@ -206,12 +245,12 @@ class PairMerger:
         )
         self._quota_logged = True
 
-    def held_shares(self, condition_id: str, token_ids: List[str]) -> Dict[str, float]:
+    def held_shares(self, condition_id: str, token_ids: List[str], timeout: float = 10) -> Dict[str, float]:
         """Outcome-token balances of the deposit wallet from the data API."""
         response = requests.get(
             f"{DATA_API_URL}/v2/positions",
             params={"user": self.bot.config.safe_address, "condition": condition_id},
-            timeout=10,
+            timeout=timeout,
         )
         response.raise_for_status()
         sizes = {token: 0.0 for token in token_ids}
@@ -226,7 +265,7 @@ class PairMerger:
 
     def submit(self, market_id: str, condition_id: str, version: str, neg_risk: bool, shares: float) -> Optional[str]:
         """Start one merge. Returns the relayer transaction id."""
-        if market_id in self.pending:
+        if market_id in self.pending or self.redeem_pending is not None:
             return None
         units = share_units(shares)
         if units < share_units(MIN_MERGE_SHARES):
@@ -236,6 +275,13 @@ class PairMerger:
             {"target": merge["ledger"], "value": "0", "data": approval_calldata(merge["target"])},
             {"target": merge["target"], "value": "0", "data": merge["data"]},
         ]
+        tx_id = self._submit_batch(calls, "Merge position")
+        self.pending[market_id] = {"tx_id": tx_id, "shares": units / 1e6, "since": time.time()}
+        self.logger.info("Merge submitted: %.2f pairs on %s, tx %s", units / 1e6, market_id[:16], tx_id)
+        return tx_id
+
+    def _submit_batch(self, calls: List[Dict[str, str]], metadata: str) -> str:
+        """Sign `calls` as one deposit-wallet batch and hand it to the relayer."""
         signer = self.bot.signer
         deposit_wallet = to_checksum_address(self.bot.config.safe_address)
         params = _tx_view(self._request(
@@ -255,7 +301,7 @@ class PairMerger:
             "to": FACTORY,
             "nonce": str(nonce),
             "signature": signature,
-            "metadata": "Merge position",
+            "metadata": metadata,
             "depositWalletParams": {
                 "depositWallet": deposit_wallet,
                 "deadline": str(deadline),
@@ -266,26 +312,163 @@ class PairMerger:
         tx_id = str(submitted.get("transactionID") or submitted.get("transactionId") or "")
         if not tx_id:
             raise RuntimeError("relayer accepted no transaction id")
-        self.pending[market_id] = {"tx_id": tx_id, "shares": units / 1e6, "since": time.time()}
-        self.logger.info("Merge submitted: %.2f pairs on %s, tx %s", units / 1e6, market_id[:16], tx_id)
         return tx_id
+
+    def _tx_state(self, tx_id: str) -> Dict[str, Any]:
+        tx = _tx_view(self._request("GET", f"/v1/account/transactions/{tx_id}"))
+        return {
+            "state": str(tx.get("state") or tx.get("status") or "").upper(),
+            "error": str(tx.get("error_msg") or tx.get("error") or "")[:200],
+        }
+
+    def queue_redeem(
+        self, slug: str, condition_id: str, version: str, token_id: str, outcome_index: int,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Remember the losing token of a resolved window. Only V2 books are known to redeem this way."""
+        if self.dry_run or version != "v2" or not condition_id or not token_id:
+            return False
+        if not self.ready():
+            # Without relayer keys nothing could ever be sent; do not pile up a queue.
+            return False
+        token_id = str(token_id)
+        if token_id in self.redeems:
+            return False
+        row = {
+            "token_id": token_id, "slug": slug or "", "condition_id": condition_id,
+            "outcome_index": int(outcome_index),
+            "due": (now if now is not None else time.time()) + REDEEM_SETTLE_WAIT,
+            "tries": 0,
+        }
+        self.redeems[token_id] = row
+        self._db("redeem_save", row)
+        return True
+
+    def sweep_redeems(self, now: Optional[float] = None) -> int:
+        """Poll the batch in flight, or send the next one. Returns positions closed."""
+        now = now if now is not None else time.time()
+        if self.redeem_pending is not None:
+            return self._poll_redeems(now)
+        if not self.redeems or now < self._redeem_retry_at:
+            return 0
+        due = sorted(
+            (row for row in self.redeems.values() if now >= float(row["due"])),
+            key=lambda row: float(row["due"]),
+        )
+        if not due:
+            return 0
+        if len(due) < REDEEM_BATCH and now - float(due[0]["due"]) < REDEEM_MAX_WAIT:
+            return 0
+        # One wallet nonce at a time: merges in flight go first.
+        if self.pending or not self.available():
+            return 0
+        calls, tokens = [], []
+        started = time.monotonic()
+        try:
+            for row in due[:REDEEM_BATCH]:
+                if calls and time.monotonic() - started > REDEEM_LOOKUP_BUDGET:
+                    break
+                token = str(row["token_id"])
+                held = self.held_shares(row["condition_id"], [token], timeout=4).get(token, 0.0)
+                units = share_units(held)
+                if units <= 0:
+                    # Merged, sold, or already redeemed: nothing left to close.
+                    self.logger.info("Nothing left to close on %s", row.get("slug") or token[:16])
+                    self._forget_redeem(token)
+                    continue
+                calls.append(redeem_call(row["condition_id"], int(row["outcome_index"]), units))
+                tokens.append(token)
+            if not calls:
+                return 0
+            tx_id = self._submit_batch(calls, "Redeem positions")
+        except RelayerQuotaError as exc:
+            self.note_quota(exc.reset_at)
+            return 0
+        except Exception as exc:
+            self._redeem_retry_at = now + 60.0
+            self.logger.error("Closing lost positions failed: %s", exc)
+            return 0
+        self.redeem_pending = {"tx_id": tx_id, "tokens": tokens, "since": now}
+        self._redeem_polled = now
+        self.logger.info("Closing %d lost position(s), tx %s", len(tokens), tx_id)
+        return 0
+
+    def _poll_redeems(self, now: float) -> int:
+        entry = self.redeem_pending
+        if entry is None or now - self._redeem_polled < REDEEM_POLL_EVERY:
+            return 0
+        self._redeem_polled = now
+        try:
+            tx = self._tx_state(entry["tx_id"])
+        except RelayerQuotaError as exc:
+            self.note_quota(exc.reset_at)
+            return 0
+        except Exception as exc:
+            self.logger.debug("Redeem poll failed: %s", exc)
+            if now - float(entry["since"]) <= 600:
+                return 0
+            tx = {"state": "FAILED", "error": "no answer from the relayer"}
+        if tx["state"] in CONFIRMED:
+            self.redeem_pending = None
+            for token in entry["tokens"]:
+                self._forget_redeem(token)
+            self.logger.info("Closed %d lost position(s)", len(entry["tokens"]))
+            return len(entry["tokens"])
+        if tx["state"] in FAILED or now - float(entry["since"]) > 600:
+            self.redeem_pending = None
+            dropped = 0
+            for token in entry["tokens"]:
+                row = self.redeems.get(token)
+                if row is None:
+                    continue
+                row["tries"] = int(row.get("tries") or 0) + 1
+                if row["tries"] >= REDEEM_TRIES:
+                    self._forget_redeem(token)
+                    dropped += 1
+                else:
+                    row["due"] = now + REDEEM_SETTLE_WAIT
+                    self._db("redeem_save", row)
+            self.logger.error(
+                "Closing %d lost position(s) failed: %s%s",
+                len(entry["tokens"]), tx["error"] or tx["state"] or "timed out",
+                f" ({dropped} given up after {REDEEM_TRIES} tries)" if dropped else "",
+            )
+        return 0
+
+    def _forget_redeem(self, token_id: str) -> None:
+        self.redeems.pop(token_id, None)
+        self._db("redeem_clear", token_id)
+
+    def _db(self, name: str, *args) -> None:
+        # The sweep runs in a worker thread; the queue is written back on the loop's thread.
+        if self.db is not None:
+            self._journal.append((name, tuple(dict(a) if isinstance(a, dict) else a for a in args)))
+
+    def flush_db(self) -> None:
+        """Write queue changes to the database. Call from the thread that owns it."""
+        journal, self._journal = self._journal, []
+        for name, args in journal:
+            method = getattr(self.db, name, None)
+            if not callable(method):
+                continue
+            try:
+                method(*args)
+            except Exception as exc:
+                self.logger.debug("%s failed: %s", name, exc)
 
     def poll(self, market_id: str) -> str:
         """'confirmed', 'failed', or 'pending'."""
         entry = self.pending.get(market_id)
         if not entry:
             return "failed"
-        tx = _tx_view(self._request("GET", f"/v1/account/transactions/{entry['tx_id']}"))
-        state = str(tx.get("state") or tx.get("status") or "").upper()
+        tx = self._tx_state(entry["tx_id"])
+        state = tx["state"]
         if state in CONFIRMED:
             self.pending.pop(market_id, None)
             return "confirmed"
         if state in FAILED or time.time() - entry["since"] > 600:
             self.pending.pop(market_id, None)
-            self.logger.error(
-                "Merge failed on %s: %s",
-                market_id[:16], str(tx.get("error_msg") or tx.get("error") or state)[:200],
-            )
+            self.logger.error("Merge failed on %s: %s", market_id[:16], tx["error"] or state)
             return "failed"
         return "pending"
 

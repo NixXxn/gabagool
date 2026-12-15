@@ -170,6 +170,7 @@ class GabagoolConfig:
     late_favorite: bool = True
     late_budget_fraction: float = 0.05
     merge_pairs: bool = True
+    redeem_lost: bool = True
     record_books: bool = True
 
 
@@ -289,6 +290,7 @@ class Config:
                 late_favorite=g.get("late_favorite", config.gabagool.late_favorite),
                 late_budget_fraction=g.get("late_budget_fraction", config.gabagool.late_budget_fraction),
                 merge_pairs=g.get("merge_pairs", config.gabagool.merge_pairs),
+                redeem_lost=g.get("redeem_lost", config.gabagool.redeem_lost),
                 record_books=g.get("record_books", config.gabagool.record_books),
             )
 

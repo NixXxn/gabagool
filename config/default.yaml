@@ -82,6 +82,7 @@ gabagool:
   late_favorite: true
   late_budget_fraction: 0.05
   merge_pairs: true
+  redeem_lost: true                 # clear lost positions of resolved windows (same relayer keys)
   record_books: true
 
 # =============================================================================

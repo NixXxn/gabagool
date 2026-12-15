@@ -258,6 +258,8 @@ class GabagoolBot:
         self.db: Optional[TradingDatabase] = None
         self.strategy: Optional[GabagoolStrategy] = None
         self.payout: Optional[PayoutService] = None
+        # Redeems the losing shares of resolved windows; shares the merger's relayer.
+        self.redeemer: Optional[PairMerger] = None
 
         # State
         self.consecutive_failures = 0
@@ -340,6 +342,10 @@ class GabagoolBot:
             recorder = None
             if g.record_books:
                 recorder = BookRecorder(str(PROJECT_ROOT / self.config.data_dir))
+            merger = None
+            if g.merge_pairs or g.redeem_lost:
+                merger = PairMerger(self.bot, dry_run=self.dry_run, db=self.db)
+            self.redeemer = merger if g.redeem_lost else None
             self.strategy = GabagoolStrategy(
                 bot=self.bot,
                 config=strategy_config,
@@ -349,7 +355,7 @@ class GabagoolBot:
                 db=self.db,
                 spot_feed=spot_feed,
                 recorder=recorder,
-                merger=PairMerger(self.bot, dry_run=self.dry_run) if g.merge_pairs else None,
+                merger=merger if g.merge_pairs else None,
             )
             self.logger.info("  [OK] GabagoolStrategy")
 
@@ -439,8 +445,35 @@ class GabagoolBot:
                 label, winner, profit,
             )
             self._settle_wait.discard(pos.market_id)
+            self._queue_lost_shares(gamma, market, winner)
             closed += 1
         return closed
+
+    def _queue_lost_shares(self, gamma, market, winner: str) -> None:
+        """Hand the losing token of a resolved Up/Down window to the redeemer."""
+        if self.redeemer is None or not market:
+            return
+        try:
+            parsed = gamma.parse_market(market)
+            if "-updown-" not in (parsed.slug or ""):
+                return
+            # Up is outcome 0 and Down outcome 1 on the Router.
+            token, index = (parsed.no_token_id, 1) if winner == "YES" else (parsed.yes_token_id, 0)
+            self.redeemer.queue_redeem(parsed.slug, parsed.condition_id, parsed.version, token, index)
+            self.redeemer.flush_db()
+        except Exception as e:
+            self.logger.debug("Could not queue lost shares: %s", e)
+
+    async def _close_lost_positions(self) -> None:
+        """Send or poll one batch of lost-position redeems. Never stops the loop."""
+        if self.redeemer is None:
+            return
+        try:
+            await asyncio.to_thread(self.redeemer.sweep_redeems)
+        except Exception as e:
+            self.logger.error("Closing lost positions failed: %s", e)
+        finally:
+            self.redeemer.flush_db()
 
     def _attach_resolve_time(self, gamma, pos) -> None:
         market = gamma.get_market_by_id(pos.market_id)
@@ -522,6 +555,7 @@ class GabagoolBot:
                 closed = self._settle_due_positions()
                 if closed:
                     self.logger.info("Settled %d position(s)", closed)
+                await self._close_lost_positions()
 
                 # Drop incomplete books that have no resolve time and are past the hold limit
                 cleaned = self.position_tracker.cleanup_expired()
