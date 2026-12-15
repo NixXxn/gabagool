@@ -102,21 +102,47 @@ class Plan:
     edge: float = 0.0
 
 
-def _down(value: float) -> float:
+def _tick(tick: Any = None) -> Decimal:
+    if tick is None:
+        return TICK
+    try:
+        value = Decimal(str(tick))
+    except Exception:
+        return TICK
+    return value if value > 0 else TICK
+
+
+def _down_price(value: float, tick: Any = None) -> float:
+    step = _tick(tick)
+    return float(Decimal(str(round(value, 8))).quantize(step, rounding=ROUND_DOWN))
+
+
+def _up_price(value: float, tick: Any = None) -> float:
+    # round first: float noise (0.40 + 0.01) must not bump an extra tick.
+    step = _tick(tick)
+    return float(Decimal(str(round(value, 8))).quantize(step, rounding=ROUND_UP))
+
+
+def _down_shares(value: float) -> float:
+    """Share lots stay at 0.01 even when the price tick is $0.001."""
     return float(Decimal(str(round(value, 6))).quantize(TICK, rounding=ROUND_DOWN))
-
-
-def _up(value: float) -> float:
-    # round(…, 6) first: 0.40 + 0.01 is 0.41000000000000003 in floats.
-    return float(Decimal(str(round(value, 6))).quantize(TICK, rounding=ROUND_UP))
 
 
 def min_buy_shares(price: float) -> float:
     """Fewest shares a marketable BUY may send. 5 shares and at least $1."""
     if price <= 0:
         return float("inf")
+    # Share lots stay at 0.01 even when the price tick is $0.001.
     dollars = float((MIN_BUY_USDC / Decimal(str(price))).quantize(TICK, rounding=ROUND_UP))
     return max(MIN_SHARES, dollars)
+
+
+def market_tick(market: Any) -> Decimal:
+    """Use Gamma's orderPriceMinTickSize when present; otherwise one cent."""
+    tick = getattr(market, "price_tick", None)
+    if tick not in (None, "", 0):
+        return _tick(tick)
+    return TICK
 
 
 def _other(side: str) -> str:
@@ -150,7 +176,7 @@ def plan_buy(
         need = min_buy_shares(price)
         shares = max(shares, need)
         shares = min(shares, depths.get(side, 0.0), budget / price)
-        shares = _down(shares)
+        shares = _down_shares(shares)
         return shares if shares + 1e-9 >= need else 0.0
 
     # Pair buy: complete pairs at a locked-in profit.
@@ -225,19 +251,24 @@ def plan_buy(
     return None
 
 
-def hedge_target(holding: Holding, max_combined: float) -> Optional[Tuple[str, float, float]]:
+def hedge_target(
+    holding: Holding, max_combined: float, tick: Any = None
+) -> Optional[Tuple[str, float, float]]:
     """(lighter side, limit, shares) that pairs every unpaired share at max_combined or less.
 
-    A resting limit fills as maker, so there is no fee in the price.
+    A resting limit fills as maker, so there is no fee in the price. The limit
+    uses the book's price tick ($0.001 on many 15m/1h books) so we are not a
+    full cent behind top of book.
     """
+    step = _tick(tick)
     for heavy in ("YES", "NO"):
         excess = holding.shares(heavy) - holding.shares(_other(heavy))
         if excess + 1e-9 < MIN_SHARES:
             continue
-        price = min(_down(max_combined - holding.avg(heavy)), 0.99)
-        if price < 0.01:
+        price = min(_down_price(max_combined - holding.avg(heavy), step), 0.999)
+        if price < float(step):
             return None
-        return _other(heavy), price, _down(excess)
+        return _other(heavy), price, _down_shares(excess)
     return None
 
 
@@ -246,8 +277,10 @@ def plan_sell(
     bids: Dict[str, float],
     bid_depths: Dict[str, float],
     holding: Holding,
+    tick: Any = None,
 ) -> Optional[Plan]:
     """Sell the unpaired shares of the heavier side when the bid pays well over fair value."""
+    step = _tick(tick)
     fair = {"YES": fair_up, "NO": 1.0 - fair_up}
     for side in ("YES", "NO"):
         excess = holding.shares(side) - holding.shares(_other(side))
@@ -256,8 +289,8 @@ def plan_sell(
         bid = bids.get(side, 0.0)
         if bid - fair[side] < SELL_EDGE:
             continue
-        limit = min(_up(fair[side] + 0.01), bid)
-        shares = _down(min(excess, bid_depths.get(side, 0.0)))
+        limit = min(_up_price(fair[side] + float(step), step), bid)
+        shares = _down_shares(min(excess, bid_depths.get(side, 0.0)))
         if shares + 1e-9 < MIN_SHARES:
             continue
         return Plan("SELL", side, limit, shares, "excess", bid - fair[side])
@@ -390,11 +423,13 @@ class Accumulator:
         holding = self.holding(market.id)
         fair = {"YES": fair_up, "NO": 1.0 - fair_up}
 
+        tick = market_tick(market)
         sell = plan_sell(
             fair_up,
             {side: tops[side][0] for side in books},
-            {side: depth_at(books[side], "bids", fair[side] + 0.01) for side in books},
+            {side: depth_at(books[side], "bids", fair[side] + float(tick)) for side in books},
             holding,
+            tick=tick,
         )
         if sell is not None:
             sold = await self._sell(market, sell, tokens[sell.side], fair[sell.side], books[sell.side])
@@ -432,7 +467,8 @@ class Accumulator:
             filled = await self._book_hedge_fills(row, books)
             row = self.hedges.get(market.id)
         holding = self.holding(market.id)
-        target = hedge_target(holding, self.cfg.max_combined_cost)
+        tick = market_tick(market)
+        target = hedge_target(holding, self.cfg.max_combined_cost, tick=tick)
         if market.id in self._hedge_done:
             if row is not None:
                 await self._drop_hedge(market.id, "kept one-sided")
@@ -462,11 +498,25 @@ class Accumulator:
         if target is None or left < HEDGE_MIN_LEFT:
             return filled
         side, price, shares = target
-        ask = top_of_book(books.get(side) or {})[2]
+        # Books move fast under NEX; refresh the complement before resting or taking.
         token = market.yes_token_id if side == "YES" else market.no_token_id
+        fresh = await asyncio.to_thread(self.s.bot.get_order_book, token) or {}
+        books = dict(books)
+        books[side] = fresh
+        ask = top_of_book(fresh)[2]
+        bid = top_of_book(fresh)[0]
         if 0 < ask <= price:
             # Crossing: take the ask now instead of resting (post-only would reject).
             return await self._take_hedge(market, side, token, ask, shares, books) or filled
+        # Sit at the front of the bid queue when the cap allows, using the book's tick.
+        if bid > 0:
+            join = _down_price(min(price, bid + float(tick)), tick)
+            if join >= float(tick) and (ask <= 0 or join < ask):
+                price = join
+            else:
+                price = _down_price(price, tick)
+        else:
+            price = _down_price(price, tick)
         try:
             size_s, _, _ = lot_amounts(price, shares, "BUY")
         except ValueError:
@@ -513,7 +563,7 @@ class Accumulator:
         need = min_buy_shares(ask)
         want = max(shares, need)
         depth = depth_at(books.get(side) or {}, "asks", ask)
-        want = _down(min(want, depth))
+        want = _down_shares(min(want, depth))
         if want + 1e-9 < need:
             self.logger.info(
                 "Pair ask $%.2f is under the hedge price but thinner than the $1 lot on %s",
@@ -822,7 +872,7 @@ class Accumulator:
                     merger.held_shares, market.condition_id,
                     [market.yes_token_id, market.no_token_id],
                 )
-                pairs = _down(min(pairs, held.get(market.yes_token_id, 0.0), held.get(market.no_token_id, 0.0)))
+                pairs = _down_shares(min(pairs, held.get(market.yes_token_id, 0.0), held.get(market.no_token_id, 0.0)))
                 if pairs + 1e-9 < MIN_SHARES:
                     continue
                 await asyncio.to_thread(

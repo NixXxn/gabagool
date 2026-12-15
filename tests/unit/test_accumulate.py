@@ -213,6 +213,8 @@ def test_hedge_target_prices_the_pair_at_the_cap():
     assert hedge_target(Holding(yes_shares=10, yes_cost=4.2), 0.96) == ("NO", 0.54, 10.0)
     assert hedge_target(Holding(yes_shares=10, yes_cost=4.2, no_shares=6, no_cost=3.0), 0.96) is None
     assert hedge_target(Holding(no_shares=5, no_cost=4.9), 0.96) is None
+    # Sub-penny books: do not round the hedge back to a full cent.
+    assert hedge_target(Holding(yes_shares=10, yes_cost=4.37), 0.96, tick=0.001) == ("NO", 0.523, 10.0)
 
 
 def test_accumulator_waits_without_fair_value():

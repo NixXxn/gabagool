@@ -252,6 +252,13 @@ class TestHybridEntry(unittest.TestCase):
         )
         self.assertEqual(choice, ("YES", 0.39, 0.41))
 
+    def test_sub_penny_maker_limit_uses_the_book_tick(self):
+        self.assertAlmostEqual(maker_limit(0.452, 0.46, tick=0.001), 0.451)
+        self.assertAlmostEqual(maker_limit(0.452, 0.46, tick=0.01), 0.44)
+        self.assertAlmostEqual(
+            hedge_limit(0.43, "YES", 0.46, 0.46, 0.96, 0.03, 0.05, tick=0.001), 0.459
+        )
+
     def test_three_cents_of_slack_blocks_a_tight_pair(self):
         self.assertIsNone(choose_maker(
             0.45, 0.45, 100, 100, 0.46, 0.46, 0.96, 0.03, rate=0.01,

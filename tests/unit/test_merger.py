@@ -88,3 +88,14 @@ def test_gamma_parses_window_fields():
     assert market.price_to_beat == 46872.63 and market.twap_lookback == 60
     assert market.start_date.timestamp() == market.end_date.timestamp() - 900
     assert market.condition_id == CONDITION and market.version == "v2"
+    assert market.price_tick == 0.01
+
+
+def test_gamma_reads_sub_penny_ticks():
+    market = GammaClient().parse_market({
+        "id": "2", "slug": "btc-updown-15m-1", "question": "q",
+        "outcomes": '["Up","Down"]', "clobTokenIds": '["a","b"]',
+        "endDate": "2026-12-14T12:15:00Z", "orderPriceMinTickSize": 0.001,
+        "orderMinSize": 5,
+    })
+    assert market.price_tick == 0.001

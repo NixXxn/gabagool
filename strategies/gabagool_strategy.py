@@ -60,6 +60,8 @@ MIN_COMBINED_COST = 0.75
 # A lone filled leg this far above its buy price cancels the resting opposite order.
 WINNER_GAIN = 0.50
 TICK = Decimal("0.01")
+# Many 15m/1h books now quote in $0.001; 5m is still usually $0.01.
+FINE_TICK = Decimal("0.001")
 # A GTD stops matching one minute before the timestamp on the order.
 GTD_SECURITY_SECONDS = 60
 # The CLOB rejects an expiration that is under three minutes away.
@@ -185,12 +187,35 @@ def net_pair_cost(yes_price: float, no_price: float, rate: float, taker_sides: s
     return cost
 
 
-def maker_limit(ask: float, ceiling: float, floor: float = MIN_LEG_PRICE) -> float:
+def price_tick_of(market_or_tick: Any = None) -> Decimal:
+    """CLOB price grid for a market, or the legacy one-cent default."""
+    if market_or_tick is None:
+        return TICK
+    if isinstance(market_or_tick, (int, float, Decimal, str)):
+        try:
+            tick = Decimal(str(market_or_tick))
+        except Exception:
+            return TICK
+        return tick if tick > 0 else TICK
+    tick = getattr(market_or_tick, "price_tick", None)
+    if tick in (None, "", 0):
+        return TICK
+    try:
+        value = Decimal(str(tick))
+    except Exception:
+        return TICK
+    return value if value > 0 else TICK
+
+
+def maker_limit(
+    ask: float, ceiling: float, floor: float = MIN_LEG_PRICE, tick: Any = None
+) -> float:
     """One tick under the ask and under the ceiling, so a buy rests as maker."""
     if ask <= 0 or ceiling <= 0:
         return 0.0
-    cap = min(Decimal(str(ask)) - TICK, Decimal(str(ceiling)) - TICK)
-    cap = cap.quantize(TICK, rounding=ROUND_DOWN)
+    step = price_tick_of(tick)
+    cap = min(Decimal(str(ask)) - step, Decimal(str(ceiling)) - step)
+    cap = cap.quantize(step, rounding=ROUND_DOWN)
     if cap < Decimal(str(floor)):
         return 0.0
     return float(cap)
@@ -283,20 +308,22 @@ def choose_maker(
     yes_spread: float = 0.0,
     no_spread: float = 0.0,
     rate: float = 0.0,
+    tick: Any = None,
 ) -> Optional[Tuple[str, float, float]]:
     """Rest the cheaper ask. A wider spread wins a tie. Returns (side, maker price, other ask)."""
+    step = price_tick_of(tick)
     candidates = []
     for side, ask, other, ceiling, other_depth, spread, rank in (
         ("YES", yes_ask, no_ask, yes_ceiling, no_depth, yes_spread, 0),
         ("NO", no_ask, yes_ask, no_ceiling, yes_depth, no_spread, 1),
     ):
-        limit = maker_limit(ask, ceiling)
+        limit = maker_limit(ask, ceiling, tick=step)
         if limit <= 0:
             continue
         # Three cents against the hedge must still clear the cap. A $0.45
         # maker with the other ask at $0.43 was filled, and one tick later
         # the hedge no longer fitted.
-        slacked = float((Decimal(str(other)) + HEDGE_SLACK).quantize(TICK))
+        slacked = float((Decimal(str(other)) + HEDGE_SLACK).quantize(step))
         yes_price, no_price = (limit, slacked) if side == "YES" else (slacked, limit)
         taker_side = "NO" if side == "YES" else "YES"
         net = net_pair_cost(yes_price, no_price, rate, {taker_side})
@@ -319,10 +346,12 @@ def hedge_limit(
     max_combined: float,
     min_margin: float,
     rate: float,
+    tick: Any = None,
 ) -> float:
     """Highest complement bid that still clears the cap against a filled maker."""
-    price = (Decimal(str(no_ceiling if maker_side == "YES" else yes_ceiling)) - TICK)
-    price = price.quantize(TICK, rounding=ROUND_DOWN)
+    step = price_tick_of(tick)
+    price = (Decimal(str(no_ceiling if maker_side == "YES" else yes_ceiling)) - step)
+    price = price.quantize(step, rounding=ROUND_DOWN)
     floor = Decimal(str(MIN_LEG_PRICE))
     taker_side = "NO" if maker_side == "YES" else "YES"
     while price >= floor:
@@ -335,7 +364,7 @@ def hedge_limit(
             yes_price, no_price, yes_ceiling, no_ceiling, max_combined, min_margin, net=net
         ):
             return other
-        price -= TICK
+        price -= step
     return 0.0
 
 
@@ -650,6 +679,13 @@ class GabagoolStrategy:
     def window_in_stats(self, market_id: str) -> bool:
         trades = getattr(self.stats_tracker, "trades", None) or []
         return any(getattr(trade, "market_id", None) == market_id for trade in trades)
+
+    def _tick_for_slug(self, slug: str) -> Decimal:
+        """Price tick for a known window. Unknown slugs stay on one cent."""
+        for market in self._markets.values():
+            if (getattr(market, "slug", "") or "") == slug:
+                return price_tick_of(market)
+        return TICK
 
     def fair_for(self, market_id: str, side: str) -> Optional[float]:
         """Model probability for YES or NO of a known window. None without a feed."""
@@ -970,6 +1006,7 @@ class GabagoolStrategy:
             book_spread(yes_book),
             book_spread(no_book),
             rate,
+            tick=getattr(market, "price_tick", TICK),
         )
         if plan is None:
             return False
@@ -1171,6 +1208,7 @@ class GabagoolStrategy:
             self.config.max_combined_cost,
             self.config.min_profit_margin,
             fee_rate_for_slug(row.get("slug") or ""),
+            tick=self._tick_for_slug(row.get("slug") or ""),
         )
         if limit <= 0:
             return await self._give_up_fill(row, order, unhedged, hedged)
@@ -1245,6 +1283,7 @@ class GabagoolStrategy:
                 self.config.max_combined_cost,
                 self.config.min_profit_margin,
                 fee_rate_for_slug(row.get("slug") or ""),
+                tick=self._tick_for_slug(row.get("slug") or ""),
             )
         try:
             lot_s, _, _ = lot_amounts(price, matched - booked, "BUY")

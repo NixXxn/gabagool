@@ -83,6 +83,20 @@ class Market:
     timeframe: str = ""
     version: str = ""
     neg_risk: bool = False
+    # CLOB price grid. BTC/SOL 15m and many 1h books are $0.001; 5m is still $0.01.
+    price_tick: float = 0.01
+    order_min_size: float = 5.0
+
+
+def _price_tick(data: Dict[str, Any]) -> float:
+    """CLOB price increment for this book. Defaults to one cent."""
+    try:
+        tick = float(data.get("orderPriceMinTickSize") or 0.01)
+    except (TypeError, ValueError):
+        return 0.01
+    if tick <= 0 or tick > 0.1:
+        return 0.01
+    return tick
 
 
 class GammaClient(ThreadLocalSessionMixin):
@@ -370,6 +384,8 @@ class GammaClient(ThreadLocalSessionMixin):
             timeframe=timeframe,
             version=str(data.get("version") or ""),
             neg_risk=bool(data.get("negRisk")),
+            price_tick=_price_tick(data),
+            order_min_size=float(data.get("orderMinSize") or 5),
         )
 
     def get_all_active_markets(
