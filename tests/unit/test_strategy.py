@@ -49,7 +49,7 @@ class TestStrategyConfig(unittest.TestCase):
         self.assertTrue(winner_ran(0.32, 0.48))
         self.assertFalse(winner_ran(0.32, 0.47))
         self.assertEqual(config.assets, ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"])
-        self.assertEqual(config.timeframes, ["15m", "1h"])
+        self.assertEqual(config.timeframes, ["5m", "15m", "1h"])
 
     def test_custom_config(self):
         """Test custom configuration."""
@@ -76,7 +76,7 @@ class TestLoadedProfiles(unittest.TestCase):
             self.assertEqual(gabagool.max_combined_cost, 0.96, name)
             self.assertEqual(gabagool.min_profit_margin, 0.03, name)
             self.assertEqual(gabagool.max_concurrent_arbitrages, 3, name)
-            self.assertEqual(gabagool.market_timeframes, ["15m", "1h"], name)
+            self.assertEqual(gabagool.market_timeframes, ["5m", "15m", "1h"], name)
 
 
 class TestBuysNear(unittest.TestCase):

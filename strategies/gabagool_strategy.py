@@ -412,7 +412,7 @@ class StrategyConfig:
     assets: List[str] = field(default_factory=lambda: [
         "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"
     ])
-    timeframes: List[str] = field(default_factory=lambda: ["15m", "1h"])
+    timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
     min_time_to_resolution: int = 120
 
     # "accumulate" buys both sides in clips against fair value; "maker" rests one leg.
@@ -421,7 +421,7 @@ class StrategyConfig:
     require_fair_value: bool = False
     value_edge: float = 0.04
     imbalance_cap: float = 10.0
-    window_budget_fraction: float = 0.10
+    window_budget_fraction: float = 0.30
     late_favorite: bool = True
     late_budget_fraction: float = 0.05
     merge_pairs: bool = True
@@ -487,15 +487,15 @@ class GabagoolStrategy:
             trade_size=config.get("trade_size", 5.0),
             assets=config.get("assets", ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"]),
             timeframes=[
-                frame for frame in config.get("timeframes", ["15m", "1h"])
-                if frame in ("15m", "1h")
-            ] or ["15m", "1h"],
+                frame for frame in config.get("timeframes", ["5m", "15m", "1h"])
+                if frame in ("5m", "15m", "1h")
+            ] or ["5m", "15m", "1h"],
             min_time_to_resolution=config.get("min_time_to_resolution", 120),
             entry_mode=str(config.get("entry_mode", "maker") or "maker").lower(),
             require_fair_value=bool(config.get("require_fair_value", False)),
             value_edge=float(config.get("value_edge", 0.04)),
             imbalance_cap=float(config.get("imbalance_cap", 10.0)),
-            window_budget_fraction=float(config.get("window_budget_fraction", 0.10)),
+            window_budget_fraction=float(config.get("window_budget_fraction", 0.30)),
             late_favorite=bool(config.get("late_favorite", True)),
             late_budget_fraction=float(config.get("late_budget_fraction", 0.05)),
             merge_pairs=bool(config.get("merge_pairs", True)),

@@ -74,6 +74,7 @@ gabagool:
     - BNB
     - HYPE
   market_timeframes:
+    - 5m
     - 15m
     - 1h
   market_duration_minutes: 15
@@ -87,7 +88,7 @@ gabagool:
   require_fair_value: true
   value_edge: 0.06
   imbalance_cap: 10
-  window_budget_fraction: 0.10
+  window_budget_fraction: 0.30
   late_favorite: true
   late_budget_fraction: 0.05
   # Needs POLY_RELAYER_API_KEY or the POLY_BUILDER_* keys; otherwise pairs settle.

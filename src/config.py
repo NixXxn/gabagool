@@ -153,11 +153,11 @@ class GabagoolConfig:
     max_daily_drawdown_pct: float = 0.15
     min_wallet_balance: float = 10.0
 
-    # Target markets. 15m and 1h. 5m books were the one-sided fills.
+    # Target markets: 5m, 15m, and 1h crypto up/down books.
     target_assets: List[str] = field(default_factory=lambda: [
         "BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"
     ])
-    market_timeframes: List[str] = field(default_factory=lambda: ["15m", "1h"])
+    market_timeframes: List[str] = field(default_factory=lambda: ["5m", "15m", "1h"])
     market_duration_minutes: int = 15
 
     # Entry: "accumulate" (both sides in clips against fair value) or "maker".
@@ -166,7 +166,7 @@ class GabagoolConfig:
     require_fair_value: bool = True
     value_edge: float = 0.04
     imbalance_cap: float = 10.0
-    window_budget_fraction: float = 0.10
+    window_budget_fraction: float = 0.30
     late_favorite: bool = True
     late_budget_fraction: float = 0.05
     merge_pairs: bool = True

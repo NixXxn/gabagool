@@ -97,7 +97,7 @@ class GammaClient(ThreadLocalSessionMixin):
 
     # Live Polymarket crypto up/down books, checked 2026-12-12.
     CRYPTO = ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE")
-    WINDOWS = {"15m": 900, "1h": 3600}
+    WINDOWS = {"5m": 300, "15m": 900, "1h": 3600}
     # 15m prefixes kept for the older single-window helpers.
     COIN_SLUGS = {coin: f"{coin.lower()}-updown-15m" for coin in CRYPTO}
     COIN_SLUGS["MSTR"] = "mstr-updown-15m"
