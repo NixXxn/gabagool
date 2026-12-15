@@ -3,13 +3,16 @@ Accumulate mode: buy both sides in small clips against a fair value.
 
 Every scan looks at one window at most once and takes at most one action:
 
-1. Sell the excess of the heavier side when its bid is well above fair value.
-2. Pair buy: top up the lighter side while the pair (average cost of the
+1. Stop: sell the unpaired shares of the heavier side once the model stops
+   favouring it or its mid is STOP_DROP under what was paid. The window
+   takes no new buys after that.
+2. Sell the excess of the heavier side when its bid is well above fair value.
+3. Pair buy: top up the lighter side while the pair (average cost of the
    other side plus this ask and fee) still costs under max_combined_cost.
-3. Value buy: buy a side whose ask plus fee is at least `value_edge` under
+4. Value buy: buy a side whose ask plus fee is at least `value_edge` under
    its fair value, as long as the window stays within `imbalance_cap`
    shares of one-sidedness.
-4. Late favorite: in the last two minutes, a side the model prices at 97%+
+5. Late favorite: in the last two minutes, a side the model prices at 97%+
    can be bought a few cents under fair value with a small budget.
 
 Without a fresh fair value nothing is bought. Completed pairs are merged
@@ -55,6 +58,17 @@ HEDGE_MIN_LEFT = 20.0
 # The filled side this far up, or this likely by the model, keeps the window one-sided.
 HEDGE_CANCEL_GAIN = 0.50
 HEDGE_CANCEL_FAIR = 0.85
+# An unfilled hedge almost always means the held side is losing: the hedge only
+# fills when the price moves our way. Unpaired shares are sold once the model
+# no longer favours them, or their mid is this far under the average cost.
+STOP_FAIR = 0.50
+STOP_DROP = 0.08
+# The stop sells down to this far under the best bid, and the model trigger
+# needs a bid within this distance of fair value.
+STOP_SLIP = 0.03
+# Cheaper shares are underdog lots the $1 minimum forced on a pair buy; they
+# were never the favorite and have little left to lose.
+STOP_MIN_AVG = 0.20
 
 
 def fee_per_share(price: float, rate: float) -> float:
@@ -297,6 +311,52 @@ def plan_sell(
     return None
 
 
+def stop_limit(bid: float, tick: Any = None) -> float:
+    """Lowest price a stop sells at: STOP_SLIP under the best bid, never under one tick."""
+    step = _tick(tick)
+    return max(_up_price(bid - STOP_SLIP, step), float(step))
+
+
+def plan_stop(
+    fair_up: Optional[float],
+    bids: Dict[str, float],
+    marks: Dict[str, float],
+    bid_depths: Dict[str, float],
+    holding: Holding,
+    tick: Any = None,
+) -> Optional[Plan]:
+    """Sell the unpaired shares of the heavier side once the trade has gone wrong.
+
+    `marks` is the mid of each side (the bid when there is no ask) and
+    `bid_depths` the size bid at stop_limit() or better. Pass fair_up=None
+    when the model is not trusted; the price trigger still works.
+    """
+    for side in ("YES", "NO"):
+        excess = holding.shares(side) - holding.shares(_other(side))
+        if excess + 1e-9 < MIN_SHARES:
+            continue
+        bid = bids.get(side, 0.0)
+        if bid <= 0:
+            continue
+        avg = holding.avg(side)
+        if avg < STOP_MIN_AVG:
+            continue
+        mark = marks.get(side) or bid
+        dropped = mark <= avg - STOP_DROP + 1e-9
+        flipped = False
+        if fair_up is not None:
+            fair = fair_up if side == "YES" else 1.0 - fair_up
+            # A wide spread is no reason to dump: the bid has to be near the model's value.
+            flipped = fair < STOP_FAIR and bid + 1e-9 >= fair - STOP_SLIP
+        if not (dropped or flipped):
+            continue
+        shares = _down_shares(min(excess, bid_depths.get(side, 0.0)))
+        if shares + 1e-9 < MIN_SHARES:
+            continue
+        return Plan("SELL", side, stop_limit(bid, tick), shares, "stop", bid - avg)
+    return None
+
+
 def _levels(book: Dict[str, Any], name: str) -> List[Tuple[float, float]]:
     rows = []
     for level in book.get(name) or []:
@@ -333,6 +393,19 @@ def mid_of(book: Dict[str, Any]) -> Optional[float]:
     return None
 
 
+def sell_fill_price(book: Dict[str, Any], shares: float, limit: float) -> float:
+    """Average price a marketable sell of `shares` gets from the bids at `limit` or better."""
+    left, proceeds = shares, 0.0
+    for price, size in sorted(_levels(book, "bids"), reverse=True):
+        if price + 1e-9 < limit or left <= 1e-9:
+            break
+        take = min(left, size)
+        proceeds += take * price
+        left -= take
+    filled = shares - left
+    return proceeds / filled if filled > 1e-9 else limit
+
+
 class Accumulator:
     """Runs accumulate mode for GabagoolStrategy, sharing its bot, tracker, and db."""
 
@@ -348,6 +421,8 @@ class Accumulator:
         self._late_spent: Dict[str, float] = {}
         self.hedges: Dict[str, dict] = {}
         self._hedge_done: set = set()
+        # Windows that were stopped out: no hedge and no new buys there.
+        self._stopped: set = set()
         loader = getattr(self.s.db, "acc_hedges_open", None)
         try:
             for row in loader() if callable(loader) else []:
@@ -401,7 +476,19 @@ class Accumulator:
         if self.s.recorder is not None:
             spot = feed.price(market.asset, now) if feed is not None and market.asset else None
             self.s.recorder.record(market, yes_book, no_book, spot, fair_up, now)
-        hedged = await self._sync_hedge(market, {"YES": yes_book, "NO": no_book}, fair_up, left)
+        books = {"YES": yes_book, "NO": no_book}
+        tokens = {"YES": market.yes_token_id, "NO": market.no_token_id}
+        tick = market_tick(market)
+        hedged = await self._sync_hedge(market, books, fair_up, left)
+
+        yes_mid = mid_of(yes_book)
+        trusted = fair_up is not None and (yes_mid is None or abs(fair_up - yes_mid) <= MAX_DISAGREE)
+        # The stop runs before the model gates: a collapsed book is exactly
+        # when the model is missing or far from the mid.
+        stopped = await self._stop_out(market, books, tokens, fair_up if trusted else None, tick)
+        if stopped is not None:
+            return stopped or hedged
+
         if fair_up is None:
             if not self._no_fair_noted:
                 self.logger.info("No fair value yet (spot feed warming up); accumulate waits")
@@ -409,21 +496,17 @@ class Accumulator:
             return hedged
         self._no_fair_noted = False
 
-        yes_mid = mid_of(yes_book)
-        if yes_mid is not None and abs(fair_up - yes_mid) > MAX_DISAGREE:
+        if not trusted:
             self.logger.debug(
                 "Fair $%.3f vs mid $%.3f on %s: model not trusted here",
                 fair_up, yes_mid, market.slug or market.id[:16],
             )
             return hedged
 
-        books = {"YES": yes_book, "NO": no_book}
-        tokens = {"YES": market.yes_token_id, "NO": market.no_token_id}
         tops = {side: top_of_book(book) for side, book in books.items()}
         holding = self.holding(market.id)
         fair = {"YES": fair_up, "NO": 1.0 - fair_up}
 
-        tick = market_tick(market)
         sell = plan_sell(
             fair_up,
             {side: tops[side][0] for side in books},
@@ -437,7 +520,7 @@ class Accumulator:
                 await self._sync_hedge(market, books, fair_up, left)
             return sold or hedged
 
-        if not allow_new or not self._room_for_new_window(market.id):
+        if not allow_new or market.id in self._stopped or not self._room_for_new_window(market.id):
             return hedged
         rate = self.s.fee_rate(market.slug or "")
         asks = {side: tops[side][2] for side in books}
@@ -456,6 +539,37 @@ class Accumulator:
             await self._sync_hedge(market, books, fair_up, left)
         return bought or hedged
 
+    def _stop_plan(
+        self, market: Any, books: Dict[str, Any], fair_up: Optional[float], tick: Any
+    ) -> Optional[Plan]:
+        bids = {side: top_of_book(book)[0] for side, book in books.items()}
+        marks = {side: mid_of(book) or bids[side] for side, book in books.items()}
+        depths = {
+            side: depth_at(books[side], "bids", stop_limit(bids[side], tick)) if bids[side] > 0 else 0.0
+            for side in books
+        }
+        return plan_stop(fair_up, bids, marks, depths, self.holding(market.id), tick=tick)
+
+    async def _stop_out(
+        self, market: Any, books: Dict[str, Any], tokens: Dict[str, str],
+        fair_up: Optional[float], tick: Any,
+    ) -> Optional[bool]:
+        """Sell unpaired shares that have gone wrong. None when no stop applies."""
+        plan = self._stop_plan(market, books, fair_up, tick)
+        if plan is None:
+            return None
+        if market.id not in self._stopped:
+            self._stopped.add(market.id)
+            # Pull the hedge first: what it bought until now shrinks the excess.
+            await self._drop_hedge(market.id, "stop")
+            plan = self._stop_plan(market, books, fair_up, tick)
+            if plan is None:
+                return False
+        fair = None
+        if fair_up is not None:
+            fair = fair_up if plan.side == "YES" else 1.0 - fair_up
+        return await self._sell(market, plan, tokens[plan.side], fair, books[plan.side])
+
     async def _sync_hedge(self, market: Any, books: Dict[str, Any], fair_up: Optional[float], left: float) -> bool:
         """Keep one resting limit on the lighter side sized to the unpaired shares.
 
@@ -469,6 +583,10 @@ class Accumulator:
         holding = self.holding(market.id)
         tick = market_tick(market)
         target = hedge_target(holding, self.cfg.max_combined_cost, tick=tick)
+        if market.id in self._stopped:
+            if row is not None:
+                await self._drop_hedge(market.id, "stop")
+            return filled
         if market.id in self._hedge_done:
             if row is not None:
                 await self._drop_hedge(market.id, "kept one-sided")
@@ -762,10 +880,14 @@ class Accumulator:
         self._ledger(market, plan.side, token, "BUY", plan.reason, plan.price, shares, fair, mid_of(book))
         return True
 
-    async def _sell(self, market: Any, plan: Plan, token: str, fair: float, book: Dict[str, Any]) -> bool:
+    async def _sell(
+        self, market: Any, plan: Plan, token: str, fair: Optional[float], book: Dict[str, Any]
+    ) -> bool:
+        stop = plan.reason == "stop"
         self.logger.info(
-            "Accumulate sell %s %.2f @ $%.4f | fair $%.4f | %s",
-            plan.side, plan.shares, plan.price, fair, market.slug or market.id[:16],
+            "Accumulate %s %s %.2f @ $%.4f | fair %s | %s",
+            "stop" if stop else "sell", plan.side, plan.shares, plan.price,
+            f"${fair:.4f}" if fair is not None else "n/a", market.slug or market.id[:16],
         )
         result = await asyncio.to_thread(self.s.bot.place_order, token, plan.price, plan.shares, "SELL", "FAK")
         if not result:
@@ -789,11 +911,13 @@ class Accumulator:
         position = self.s.position_tracker.get_position(market.id)
         if position is None:
             return False
-        gain = position.take_out(plan.side, sold, sold * plan.price)
+        # A stop's limit sits under the bid; the fills come at the resting bid prices.
+        price = sell_fill_price(book, sold, plan.price) if stop else plan.price
+        gain = position.take_out(plan.side, sold, sold * price)
         self.s.db.save_position(position)
-        self.s.db.save_trade(market.id, plan.side, -sold, plan.price, -sold * plan.price, order_id)
+        self.s.db.save_trade(market.id, plan.side, -sold, price, -sold * price, order_id)
         self.logger.info("Sold %.2f %s, realized $%.4f", sold, plan.side, gain)
-        self._ledger(market, plan.side, token, "SELL", plan.reason, plan.price, sold, fair, mid_of(book))
+        self._ledger(market, plan.side, token, "SELL", plan.reason, price, sold, fair, mid_of(book))
         return True
 
     def _ledger(self, market, side, token, action, reason, price, shares, fair, mid) -> None:

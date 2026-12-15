@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 from src.position_tracker import ArbitragePosition, PositionTracker
 from strategies.accumulate import (
-    AccumulateConfig, Holding, hedge_target, min_buy_shares, plan_buy, plan_sell,
+    AccumulateConfig, Holding, hedge_target, min_buy_shares, plan_buy, plan_sell, plan_stop,
+    sell_fill_price,
 )
 from strategies.gabagool_strategy import GabagoolStrategy
 
@@ -81,6 +82,44 @@ def test_excess_is_sold_only_well_over_fair():
     assert plan_sell(0.43, {"YES": 0.45, "NO": 0.5}, {"YES": 50, "NO": 50}, held) is None
     paired = Holding(yes_shares=10, yes_cost=5.0, no_shares=10, no_cost=4.5)
     assert plan_sell(0.40, {"YES": 0.45, "NO": 0.5}, {"YES": 50, "NO": 50}, paired) is None
+
+
+def test_stop_sells_unpaired_shares_when_the_model_flips_or_the_price_drops():
+    held = Holding(yes_shares=10, yes_cost=5.4)
+    deep = {"YES": 50, "NO": 50}
+    # Still the favorite and the mid is near the cost: nothing to do.
+    assert plan_stop(0.58, {"YES": 0.52}, {"YES": 0.53}, deep, held) is None
+    # The model no longer favours YES and the bid is near its value.
+    plan = plan_stop(0.48, {"YES": 0.47}, {"YES": 0.48}, deep, held)
+    assert plan.action == "SELL" and plan.side == "YES" and plan.reason == "stop"
+    assert plan.price == 0.44 and plan.shares == 10.0
+    # No model at all: the mid 8 cents under the cost is enough.
+    plan = plan_stop(None, {"YES": 0.45}, {"YES": 0.46}, deep, held)
+    assert plan is not None and plan.price == 0.42
+    assert plan_stop(None, {"YES": 0.46}, {"YES": 0.47}, deep, held) is None
+    # A wide spread alone is no stop: the mid has not dropped and the bid is far under fair.
+    assert plan_stop(0.49, {"YES": 0.40}, {"YES": 0.50}, deep, held) is None
+    # Only what the bids can take is sold, and under five shares nothing is.
+    assert plan_stop(0.40, {"YES": 0.40}, {"YES": 0.41}, {"YES": 7.0}, held).shares == 7.0
+    assert plan_stop(0.40, {"YES": 0.40}, {"YES": 0.41}, {"YES": 3.0}, held) is None
+
+
+def test_stop_leaves_pairs_and_cheap_underdog_lots_alone():
+    paired = Holding(yes_shares=10, yes_cost=5.4, no_shares=10, no_cost=4.1)
+    deep = {"YES": 50, "NO": 50}
+    assert plan_stop(0.30, {"YES": 0.29, "NO": 0.69}, {"YES": 0.30, "NO": 0.70}, deep, paired) is None
+    # A pair buy forced to the $1 minimum leaves spare underdog shares; they stay.
+    spare = Holding(yes_shares=5, yes_cost=4.4, no_shares=16.67, no_cost=1.0)
+    assert plan_stop(0.94, {"YES": 0.93, "NO": 0.05}, {"YES": 0.94, "NO": 0.06}, deep, spare) is None
+    # Half hedged: only the unpaired part goes.
+    half = Holding(yes_shares=10, yes_cost=5.4, no_shares=5, no_cost=2.0)
+    assert plan_stop(0.40, {"YES": 0.40, "NO": 0.58}, {"YES": 0.41, "NO": 0.59}, deep, half).shares == 5.0
+
+
+def test_sell_fill_price_walks_the_bids():
+    book = {"bids": [{"price": "0.44", "size": "4"}, {"price": "0.42", "size": "10"}, {"price": "0.30", "size": "99"}]}
+    assert abs(sell_fill_price(book, 10, 0.41) - (4 * 0.44 + 6 * 0.42) / 10) < 1e-9
+    assert sell_fill_price({"bids": []}, 10, 0.41) == 0.41
 
 
 def test_take_out_books_realized_profit():
@@ -207,6 +246,61 @@ def test_value_buy_on_a_strong_favorite_still_rests_the_hedge():
     assert bot.orders[1][0] == "no" and bot.orders[1][3:] == ("BUY", "GTC")
     assert strategy.accumulator.hedges["0xm"]["side"] == "NO"
     assert "0xm" not in strategy.accumulator._hedge_done
+
+
+def _fall(bot):
+    bot.books = {
+        "yes": {"bids": [{"price": "0.44", "size": "100"}], "asks": [{"price": "0.46", "size": "100"}]},
+        "no": {"bids": [{"price": "0.53", "size": "100"}], "asks": [{"price": "0.55", "size": "100"}]},
+    }
+
+
+def test_unhedged_favorite_is_stopped_out_and_the_window_is_left_alone():
+    strategy, bot, tracker = _strategy(0.62)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    assert "0xm" in strategy.accumulator.hedges
+    _fall(bot)
+    strategy.spot_feed.fair = 0.45
+    assert asyncio.run(strategy.accumulator.step(_market(), True)) is True
+    # The hedge is pulled and the five YES go at up to 3 cents under the bid.
+    assert bot.orders[-1] == ("yes", 0.41, 5.0, "SELL", "FAK")
+    assert "0xm" not in strategy.accumulator.hedges
+    pos = tracker.get_position("0xm")
+    assert pos.yes_shares == 0 and pos.no_shares == 0
+    # Booked at the bid that was hit, about 11 cents a share under the cost.
+    assert -0.65 < pos.profit_at(1.0, 0.0) < -0.5
+    assert strategy.db.ledger[-1][5] == "SELL" and strategy.db.ledger[-1][6] == "stop"
+    # Down is now the cheap favorite, but a stopped window takes no new buys or hedges.
+    strategy.spot_feed.fair = 0.30
+    count = len(bot.orders)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    assert len(bot.orders) == count
+
+
+def test_stop_works_without_a_trusted_model():
+    strategy, bot, tracker = _strategy(0.62)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    _fall(bot)
+    # The feed is gone: the price drop alone gets the position out.
+    strategy.spot_feed.fair = None
+    assert asyncio.run(strategy.accumulator.step(_market(), True)) is True
+    assert bot.orders[-1] == ("yes", 0.41, 5.0, "SELL", "FAK")
+    assert tracker.get_position("0xm").yes_shares == 0
+
+
+def test_a_paired_window_is_never_stopped():
+    strategy, bot, tracker = _strategy(0.62)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    bot.books["no"]["asks"] = [{"price": "0.40", "size": "100"}]
+    strategy.accumulator.cfg.value_edge = 0.50
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    _fall(bot)
+    strategy.spot_feed.fair = 0.20
+    count = len(bot.orders)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    assert len(bot.orders) == count
+    pos = tracker.get_position("0xm")
+    assert pos.yes_shares == 5.0 and pos.no_shares == 5.0
 
 
 def test_hedge_target_prices_the_pair_at_the_cap():
