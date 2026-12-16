@@ -144,7 +144,23 @@ class MarketBookFeed:
             except Exception as exc:
                 self.connected = False
                 self.last_error = str(exc)[:200]
-                logger.warning("Market book feed restarting: %s", exc)
+                text = str(exc).lower()
+                # CLOB closes the market channel when every subscribed token has
+                # resolved. Drop those ids so the next scan re-subscribes only
+                # live windows instead of reconnecting into the same dead set.
+                if "all subscribed assets resolved" in text:
+                    with self._lock:
+                        dead = list(self._want)
+                        self._want.clear()
+                        for token in dead:
+                            self._books.pop(token, None)
+                            self._recv.pop(token, None)
+                    logger.info(
+                        "Market book feed: subscribed assets resolved (%d); waiting for live resubscribe",
+                        len(dead),
+                    )
+                else:
+                    logger.warning("Market book feed restarting: %s", exc)
             if self._stop.wait(2.0):
                 break
 

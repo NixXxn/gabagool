@@ -257,9 +257,19 @@ class ApiClient(ThreadLocalSessionMixin):
                 if e.response is not None and e.response.status_code == 429:
                     raise RateLimitError(detail or "Rate limit exceeded")
                 last_error = e
-                self.logger.warning(
-                    "HTTP error (attempt %s): %s %s", attempt + 1, e, detail
+                status = e.response.status_code if e.response is not None else None
+                # Missing books on resolved tokens are normal; do not warn/retry-noise.
+                book_404 = (
+                    status == 404
+                    and "no orderbook" in detail.lower()
+                    and endpoint.rstrip("/").endswith("book")
                 )
+                if book_404:
+                    self.logger.debug("No orderbook (404): %s", detail[:160])
+                else:
+                    self.logger.warning(
+                        "HTTP error (attempt %s): %s %s", attempt + 1, e, detail
+                    )
                 # A 400 is the order itself. Retrying posts the same body.
                 if e.response is not None and 400 <= e.response.status_code < 500:
                     raise ApiError(f"{e} {detail}".strip())

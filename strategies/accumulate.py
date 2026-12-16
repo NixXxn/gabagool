@@ -503,6 +503,15 @@ class Accumulator:
             return
         feed.subscribe([market.yes_token_id, market.no_token_id])
 
+    def _unsubscribe_books(self, market: Any) -> None:
+        feed = self.book_feed
+        if feed is None or not hasattr(feed, "unsubscribe"):
+            return
+        try:
+            feed.unsubscribe([market.yes_token_id, market.no_token_id])
+        except Exception:
+            pass
+
     def holding(self, market_id: str) -> Holding:
         pos = self.s.position_tracker.get_position(market_id)
         if pos is None:
@@ -540,6 +549,8 @@ class Accumulator:
         if left < HEDGE_MIN_LEFT and market.id in self.hedges:
             await self._drop_hedge(market.id, "window ending")
         if left < LATE_MIN_LEFT:
+            # Stop asking the CLOB / WS for books that are about to disappear.
+            self._unsubscribe_books(market)
             return False
         feed = self.s.spot_feed
         fair_up = feed.fair_up(market, now) if feed is not None else None
@@ -1153,6 +1164,9 @@ class Accumulator:
             end = float(row.get("resolves_at") or 0)
             if end and now > end - HEDGE_MIN_LEFT:
                 await self._drop_hedge(market_id, "window ending")
+                market = self.markets.get(market_id)
+                if market is not None:
+                    self._unsubscribe_books(market)
 
     def _db(self, name: str, *args) -> None:
         method = getattr(self.s.db, name, None)

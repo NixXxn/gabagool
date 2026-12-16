@@ -441,6 +441,13 @@ class TradingBot:
         try:
             return self.clob.get_order_book(token_id)
         except ApiError as e:
+            msg = str(e).lower()
+            # Resolved / expired windows: CLOB deletes the book. Empty is expected.
+            if "404" in msg or "no orderbook" in msg:
+                self.logger.debug(
+                    "No orderbook for %s… (resolved or expired)", str(token_id)[:16],
+                )
+                return {"bids": [], "asks": []}
             self.logger.error("Failed to get orderbook: %s", e)
             return {"bids": [], "asks": []}
 
