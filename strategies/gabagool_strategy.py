@@ -454,7 +454,7 @@ class StrategyConfig:
     late_favorite: bool = True
     late_budget_fraction: float = 0.05
     merge_pairs: bool = True
-    hedge_mode: str = "legacy"
+    hedge_mode: str = "duration_adaptive"
     adaptive_hedge: Optional[Dict[str, Any]] = None
     shadow: Optional[Dict[str, Any]] = None
 
@@ -533,7 +533,7 @@ class GabagoolStrategy:
             late_favorite=bool(config.get("late_favorite", True)),
             late_budget_fraction=float(config.get("late_budget_fraction", 0.05)),
             merge_pairs=bool(config.get("merge_pairs", True)),
-            hedge_mode=str(config.get("hedge_mode", "legacy") or "legacy").lower(),
+            hedge_mode=str(config.get("hedge_mode", "duration_adaptive") or "duration_adaptive").lower(),
             adaptive_hedge=config.get("adaptive_hedge"),
             shadow=config.get("shadow"),
         )
@@ -550,6 +550,10 @@ class GabagoolStrategy:
             max_pair=float(ah.get("max_pair", 1.05)),
             max_quote_age_ms=float(ah.get("max_quote_age_ms", 500)),
             block_add_while_unhedged=bool(ah.get("block_add_while_unhedged", True)),
+            no_reentry_after_exit=bool(ah.get("no_reentry_after_exit", True)),
+            emergency_timeout_5m=float(ah.get("emergency_timeout_5m", 60)),
+            emergency_timeout_15m=float(ah.get("emergency_timeout_15m", 120)),
+            emergency_timeout_1h=float(ah.get("emergency_timeout_1h", 180)),
         )
         self.accumulator = Accumulator(
             self,

@@ -24,13 +24,15 @@ DURATION_SOFT = {300: 10, 900: 20, 3600: 30}
 DURATION_BREAKEVEN = {300: 30, 900: 60, 3600: 90}
 DURATION_EMERGENCY = {300: 60, 900: 120, 3600: 180}
 
-LIVE_MODES = ("legacy", "adaptive_only")
+# duration_adaptive is the live name; duration_adaptive_no_stop is the shadow/backtest alias.
+LIVE_MODES = ("legacy", "adaptive_only", "duration_adaptive", "duration_adaptive_no_stop")
 SHADOW_MODES = (
     "legacy",
     "adaptive_best_90s",
     "adaptive_best_120s",
     "duration_adaptive_no_stop",
 )
+DURATION_MODES = frozenset({"duration_adaptive", "duration_adaptive_no_stop"})
 
 
 @dataclass
@@ -69,7 +71,7 @@ def emergency_timeout(mode: str, timeframe: str, cfg: AdaptiveHedgeConfig) -> Op
         return 90.0
     if mode == "adaptive_best_120s":
         return 120.0
-    if mode == "duration_adaptive_no_stop":
+    if mode in DURATION_MODES:
         dur = duration_seconds(timeframe)
         if dur == 300:
             return float(cfg.emergency_timeout_5m)
@@ -80,7 +82,15 @@ def emergency_timeout(mode: str, timeframe: str, cfg: AdaptiveHedgeConfig) -> Op
 
 
 def uses_duration_ladder(mode: str) -> bool:
-    return mode == "duration_adaptive_no_stop"
+    return mode in DURATION_MODES
+
+
+def soft_age(timeframe: str) -> float:
+    return float(DURATION_SOFT.get(duration_seconds(timeframe), 20))
+
+
+def breakeven_age(timeframe: str) -> float:
+    return float(DURATION_BREAKEVEN.get(duration_seconds(timeframe), 60))
 
 
 def pair_cap(age: float, timeframe: str, mode: str, cfg: AdaptiveHedgeConfig) -> float:

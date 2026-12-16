@@ -173,14 +173,17 @@ class GabagoolConfig:
     redeem_lost: bool = True
     record_books: bool = True
 
-    # Live hedge: "legacy" (fixed 0.96 + mid stop) or "adaptive_only" (ladder).
-    # Production stays on legacy until explicitly approved.
-    hedge_mode: str = "legacy"
+    # Live hedge: legacy | duration_adaptive | adaptive_only
+    hedge_mode: str = "duration_adaptive"
     adaptive_hedge: Dict[str, Any] = field(default_factory=lambda: {
         "initial_pair": 0.95,
         "max_pair": 1.05,
         "max_quote_age_ms": 500,
         "block_add_while_unhedged": True,
+        "no_reentry_after_exit": True,
+        "emergency_timeout_5m": 60,
+        "emergency_timeout_15m": 120,
+        "emergency_timeout_1h": 180,
     })
     # Counterfactual shadows (never place live orders). Off in production by default.
     shadow: Dict[str, Any] = field(default_factory=lambda: {

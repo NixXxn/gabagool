@@ -178,13 +178,15 @@ class _Db:
         self.ledger.append(args)
 
 
-def _strategy(fair):
+def _strategy(fair, hedge_mode="legacy"):
     bot = _Bot()
     tracker = PositionTracker(max_concurrent=3)
     risk = SimpleNamespace(config=SimpleNamespace(max_concurrent_arbitrages=3, max_total_exposure=100.0))
     stats = SimpleNamespace(trades=[], record_trade=lambda **kw: None)
     strategy = GabagoolStrategy(
-        bot, {"entry_mode": "accumulate"}, tracker, risk, stats, _Db(), spot_feed=_Feed(fair),
+        bot,
+        {"entry_mode": "accumulate", "hedge_mode": hedge_mode},
+        tracker, risk, stats, _Db(), spot_feed=_Feed(fair),
     )
     return strategy, bot, tracker
 
@@ -376,43 +378,42 @@ class _BookFeed:
         return snap, time.time()
 
 
-def _adaptive_strategy(fair):
+def _adaptive_strategy(fair, mode="duration_adaptive"):
     strategy, bot, tracker = _strategy(fair)
     feed = _BookFeed(bot)
-    strategy.accumulator.hedge_mode = "adaptive_only"
+    strategy.accumulator.hedge_mode = mode
     strategy.accumulator.book_feed = feed
     strategy.book_feed = feed
-    strategy.config.hedge_mode = "adaptive_only"
+    strategy.config.hedge_mode = mode
     return strategy, bot, tracker
 
 
-def test_adaptive_only_rests_at_initial_ladder_cap():
+def test_duration_adaptive_rests_at_initial_ladder_cap():
     strategy, bot, tracker = _adaptive_strategy(0.62)
     assert asyncio.run(strategy.accumulator.step(_market(), True)) is True
     assert bot.orders[0] == ("yes", 0.55, 5.0, "BUY", "FOK")
-    # age 0 → pair 0.95 → underdog limit ≈ 0.40 (join may sit a tick under bid+tick).
+    # age 0 → pair 0.95 → underdog limit ≈ 0.40
     assert bot.orders[1][0] == "no" and bot.orders[1][3:] == ("BUY", "GTC")
     assert abs(bot.orders[1][1] - 0.40) <= 0.01 + 1e-9
     assert strategy.accumulator.hedges["0xm"]["side"] == "NO"
 
 
-def test_adaptive_only_blocks_add_while_unhedged():
+def test_duration_adaptive_blocks_add_while_unhedged():
     strategy, bot, tracker = _adaptive_strategy(0.62)
     asyncio.run(strategy.accumulator.step(_market(), True))
     count = len(bot.orders)
-    # Another value clip would normally be allowed under imbalance_cap.
     bot.books["yes"]["asks"] = [{"price": "0.50", "size": "100"}]
     strategy.spot_feed.fair = 0.70
     asyncio.run(strategy.accumulator.step(_market(), True))
-    # No new FOK value buy while the hedge is still open.
     assert not any(o[4] == "FOK" for o in bot.orders[count:])
     assert tracker.get_position("0xm").yes_shares == 5.0
 
 
-def test_adaptive_only_has_no_mid_drop_stop():
+def test_duration_adaptive_has_no_mid_drop_stop_before_emergency():
     strategy, bot, tracker = _adaptive_strategy(0.62)
     asyncio.run(strategy.accumulator.step(_market(), True))
-    _age_hedge(strategy, seconds=120)
+    # 15m emergency is 120s; at 90s mid-drop must NOT sell.
+    _age_hedge(strategy, seconds=90)
     _fall(bot)
     strategy.spot_feed.fair = 0.45
     count = len(bot.orders)
@@ -421,10 +422,10 @@ def test_adaptive_only_has_no_mid_drop_stop():
     assert tracker.get_position("0xm").yes_shares == 5.0
 
 
-def test_adaptive_only_raises_cap_when_quote_fresh():
+def test_duration_adaptive_raises_cap_at_soft_age():
     strategy, bot, tracker = _adaptive_strategy(0.62)
     asyncio.run(strategy.accumulator.step(_market(), True))
-    # Age past 15s → cap 0.97 → limit 0.42; refresh underdog book so join updates.
+    # 15m soft = 20s → cap 0.97
     _age_hedge(strategy, seconds=20)
     bot.books["no"] = {
         "bids": [{"price": "0.40", "size": "100"}],
@@ -434,3 +435,26 @@ def test_adaptive_only_raises_cap_when_quote_fresh():
     hedge = strategy.accumulator.hedges.get("0xm")
     assert hedge is not None
     assert float(hedge["price"]) >= 0.40
+
+
+def test_duration_adaptive_emergency_cancels_limit_and_exits():
+    strategy, bot, tracker = _adaptive_strategy(0.62)
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    assert "0xm" in strategy.accumulator.hedges
+    # Past 15m emergency (120s). Heavy bids allow a sell; light asks expensive.
+    _age_hedge(strategy, seconds=125)
+    bot.books = {
+        "yes": {"bids": [{"price": "0.40", "size": "100"}], "asks": [{"price": "0.42", "size": "100"}]},
+        "no": {"bids": [{"price": "0.55", "size": "100"}], "asks": [{"price": "0.60", "size": "100"}]},
+    }
+    strategy.spot_feed.fair = 0.45
+    assert asyncio.run(strategy.accumulator.step(_market(), True)) is True
+    assert "0xm" not in strategy.accumulator.hedges
+    assert "0xm" in strategy.accumulator._stopped
+    assert any(o[3] == "SELL" for o in bot.orders)
+    # No re-entry / no new accumulation after emergency.
+    count = len(bot.orders)
+    strategy.spot_feed.fair = 0.70
+    bot.books["yes"]["asks"] = [{"price": "0.50", "size": "100"}]
+    asyncio.run(strategy.accumulator.step(_market(), True))
+    assert len(bot.orders) == count

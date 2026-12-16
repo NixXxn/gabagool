@@ -356,8 +356,13 @@ class GabagoolBot:
             self.redeemer = merger if g.redeem_lost else None
 
             # Market WS for adaptive hedge freshness + shadow (shared feed).
+            hedge_mode = str(getattr(g, "hedge_mode", "legacy") or "legacy").lower()
             need_books = (
-                str(getattr(g, "hedge_mode", "legacy")).lower() == "adaptive_only"
+                hedge_mode in {
+                    "adaptive_only",
+                    "duration_adaptive",
+                    "duration_adaptive_no_stop",
+                }
                 or bool((getattr(g, "shadow", None) or {}).get("enabled"))
             )
             if need_books:

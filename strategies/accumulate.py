@@ -32,6 +32,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.signer import lot_amounts
 from strategies.adaptive_hedge import (
     AdaptiveHedgeConfig,
+    emergency_timeout,
+    plan_emergency_best,
     plan_rest_or_take,
     quote_fresh,
 )
@@ -447,6 +449,8 @@ class Accumulator:
         self._opened_at: Dict[str, float] = {}
         # Last adaptive rest price per market (stale quotes must not relax).
         self._adaptive_rest_price: Dict[str, float] = {}
+        # Receive timestamps for books fetched this scan (REST = fresh at fetch).
+        self._book_recv: Dict[str, float] = {}
         loader = getattr(self.s.db, "acc_hedges_open", None)
         try:
             for row in loader() if callable(loader) else []:
@@ -457,8 +461,27 @@ class Accumulator:
         self._no_fair_noted = False
 
     @property
+    def adaptive_hedge_live(self) -> bool:
+        """True when live uses an adaptive ladder (no fixed mid-drop stop)."""
+        return self.hedge_mode in {
+            "adaptive_only",
+            "duration_adaptive",
+            "duration_adaptive_no_stop",
+        }
+
+    @property
+    def policy_mode(self) -> str:
+        """Canonical policy id for pair_cap / emergency helpers."""
+        if self.hedge_mode in ("duration_adaptive", "duration_adaptive_no_stop"):
+            return "duration_adaptive_no_stop"
+        if self.hedge_mode == "adaptive_only":
+            return "adaptive_only"
+        return "legacy"
+
+    # Back-compat alias used by older tests / call sites.
+    @property
     def adaptive_only(self) -> bool:
-        return self.hedge_mode == "adaptive_only"
+        return self.adaptive_hedge_live
 
     def _is_unhedged(self, holding: Holding) -> bool:
         for heavy in ("YES", "NO"):
@@ -466,15 +489,13 @@ class Accumulator:
                 return True
         return False
 
-    def _hedge_age(self, market_id: str) -> float:
-        now = time.time()
-        row = self.hedges.get(market_id)
-        if row is not None:
-            placed = float(row.get("placed_at") or 0)
-            if placed > 0:
-                return max(0.0, now - placed)
+    def _unhedged_age(self, market_id: str) -> float:
+        """Seconds since first fill. Not reset when the resting hedge is replaced."""
         opened = float(self._opened_at.get(market_id) or 0)
-        return max(0.0, now - opened) if opened > 0 else 0.0
+        return max(0.0, time.time() - opened) if opened > 0 else 0.0
+
+    def _hedge_age(self, market_id: str) -> float:
+        return self._unhedged_age(market_id)
 
     def _subscribe_books(self, market: Any) -> None:
         feed = self.book_feed
@@ -524,6 +545,11 @@ class Accumulator:
         fair_up = feed.fair_up(market, now) if feed is not None else None
         yes_book = await asyncio.to_thread(self.s.bot.get_order_book, market.yes_token_id)
         no_book = await asyncio.to_thread(self.s.bot.get_order_book, market.no_token_id)
+        # REST books fetched this scan are fresh at `now` (≤500ms gate).
+        self._book_recv = {
+            str(market.yes_token_id): now,
+            str(market.no_token_id): now,
+        }
         if self.s.recorder is not None:
             spot = feed.price(market.asset, now) if feed is not None and market.asset else None
             self.s.recorder.record(market, yes_book, no_book, spot, fair_up, now)
@@ -535,8 +561,8 @@ class Accumulator:
 
         yes_mid = mid_of(yes_book)
         trusted = fair_up is not None and (yes_mid is None or abs(fair_up - yes_mid) <= MAX_DISAGREE)
-        # Legacy stop: mid-drop after STOP_MIN_AGE. adaptive_only has no fixed stop.
-        if not self.adaptive_only:
+        # Fixed mid-drop stop is legacy only. Duration-adaptive uses emergency best-exit.
+        if not self.adaptive_hedge_live:
             stopped = await self._stop_out(market, books, tokens, tick, left)
             if stopped is not None:
                 return stopped or hedged
@@ -575,7 +601,7 @@ class Accumulator:
         if not allow_new or market.id in self._stopped or not self._room_for_new_window(market.id):
             return hedged
         if (
-            self.adaptive_only
+            self.adaptive_hedge_live
             and self.adaptive.block_add_while_unhedged
             and self._is_unhedged(holding)
         ):
@@ -653,7 +679,7 @@ class Accumulator:
 
         Returns True when the limit bought something since the last scan.
         """
-        if self.adaptive_only:
+        if self.adaptive_hedge_live:
             return await self._sync_hedge_adaptive(market, books, fair_up, left)
         row = self.hedges.get(market.id)
         filled = False
@@ -758,7 +784,7 @@ class Accumulator:
     async def _sync_hedge_adaptive(
         self, market: Any, books: Dict[str, Any], fair_up: Optional[float], left: float
     ) -> bool:
-        """adaptive_only: pair-cost ladder, rest/take, no emergency, no fixed stop."""
+        """Duration-adaptive ladder + emergency best-exit. No fixed mid-drop stop."""
         row = self.hedges.get(market.id)
         filled = False
         if row is not None:
@@ -766,11 +792,15 @@ class Accumulator:
             row = self.hedges.get(market.id)
         holding = self.holding(market.id)
         tick = market_tick(market)
+        # Emergency / stop exit: no new hedges and cancel any resting limit.
         if market.id in self._stopped or market.id in self._hedge_done:
             if row is not None:
-                await self._drop_hedge(market.id, "stop" if market.id in self._stopped else "kept one-sided")
+                await self._drop_hedge(
+                    market.id,
+                    "emergency exit" if market.id in self._stopped else "kept one-sided",
+                )
             return filled
-        # Cancel when the heavy side has already run (same as legacy).
+
         unpaired = None
         for heavy in ("YES", "NO"):
             excess = holding.shares(heavy) - holding.shares(_other(heavy))
@@ -792,37 +822,55 @@ class Accumulator:
 
         heavy, shares, avg = unpaired
         light = _other(heavy)
-        age = self._hedge_age(market.id)
+        age = self._unhedged_age(market.id)
         timeframe = getattr(market, "timeframe", "") or "15m"
-        token = market.yes_token_id if light == "YES" else market.no_token_id
+        mode = self.policy_mode
+        self.adaptive.fee_rate = float(self.s.fee_rate(market.slug or "") or 0)
+        light_token = market.yes_token_id if light == "YES" else market.no_token_id
+        heavy_token = market.yes_token_id if heavy == "YES" else market.no_token_id
 
-        underdog, recv_ts = self._fresh_book(light, token, books)
+        underdog, light_ts = self._fresh_book(light, light_token, books)
+        heavy_book, heavy_ts = self._fresh_book(heavy, heavy_token, books)
         books = dict(books)
         books[light] = underdog
-        fresh = quote_fresh(recv_ts, time.time(), self.adaptive.max_quote_age_ms)
+        books[heavy] = heavy_book
+        now = time.time()
+        light_fresh = quote_fresh(light_ts, now, self.adaptive.max_quote_age_ms)
+        heavy_fresh = quote_fresh(heavy_ts, now, self.adaptive.max_quote_age_ms)
+
+        # Emergency: sell first leg vs buy complement (fees + depth). Cancel limits first.
+        timeout = emergency_timeout(mode, timeframe, self.adaptive)
+        if (
+            timeout is not None
+            and age + 1e-9 >= timeout
+            and light_fresh
+            and heavy_fresh
+        ):
+            exited = await self._emergency_exit(
+                market, books, heavy, light, shares, avg, light_token, tick,
+            )
+            return exited or filled
 
         plan = plan_rest_or_take(
-            heavy, shares, avg, age, timeframe, "adaptive_only", underdog, self.adaptive,
+            heavy, shares, avg, age, timeframe, mode, underdog, self.adaptive,
             tick=float(tick),
         )
         if plan is None:
             return filled
 
         prior = float(self._adaptive_rest_price.get(market.id) or (row or {}).get("price") or 0)
-        # Take and ladder raises need a fresh WS quote. First rest may use REST.
         if plan.action == "take":
-            if not fresh:
+            if not light_fresh:
                 return filled
             if row is not None:
                 await self._drop_hedge(market.id, "adaptive take")
-            took = await self._take_hedge(market, light, token, plan.price, plan.shares, books)
+            took = await self._take_hedge(market, light, light_token, plan.price, plan.shares, books)
             if took:
                 self._adaptive_rest_price.pop(market.id, None)
             return took or filled
 
         price = plan.price
-        if prior > 0 and price + 1e-9 > prior and not fresh:
-            # Stale: keep the prior resting order; do not relax the limit.
+        if prior > 0 and price + 1e-9 > prior and not light_fresh:
             return filled
         remaining = float(row["size"]) - float(row["booked"] or 0) if row else 0.0
         same = (
@@ -838,15 +886,11 @@ class Accumulator:
 
         ask = top_of_book(underdog)[2]
         bid = top_of_book(underdog)[0]
-        if 0 < ask <= price:
-            if not fresh:
-                # Crossing take needs a fresh quote; fall through to rest at limit.
-                pass
-            else:
-                took = await self._take_hedge(market, light, token, ask, plan.shares, books)
-                if took:
-                    self._adaptive_rest_price.pop(market.id, None)
-                return took or filled
+        if 0 < ask <= price and light_fresh:
+            took = await self._take_hedge(market, light, light_token, ask, plan.shares, books)
+            if took:
+                self._adaptive_rest_price.pop(market.id, None)
+            return took or filled
         if bid > 0:
             join = _down_price(min(price, bid + float(tick)), tick)
             if join >= float(tick) and (ask <= 0 or join < ask):
@@ -863,7 +907,7 @@ class Accumulator:
         if size + 1e-9 < MIN_SHARES:
             return filled
         placed = await asyncio.to_thread(
-            self.s.bot.place_order, token, price, size, "BUY", "GTC", "0", True,
+            self.s.bot.place_order, light_token, price, size, "BUY", "GTC", "0", True,
         )
         if not placed:
             error = str(getattr(self.s.bot, "last_order_error", "") or "")
@@ -880,7 +924,7 @@ class Accumulator:
         if end is not None and end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
         row = {
-            "market_id": market.id, "order_id": order_id, "side": light, "token_id": token,
+            "market_id": market.id, "order_id": order_id, "side": light, "token_id": light_token,
             "price": price, "size": size, "booked": 0.0,
             "resolves_at": end.timestamp() if end is not None else 0.0,
             "placed_at": time.time(),
@@ -889,23 +933,84 @@ class Accumulator:
         self._adaptive_rest_price[market.id] = price
         self._db("acc_hedge_save", row)
         self.logger.info(
-            "Adaptive hedge %s %.2f @ $%.2f (pair <= $%.2f age %.0fs) | %s",
-            light, size, price, plan.pair_cap, age, market.slug or market.id[:16],
+            "Adaptive hedge %s %.2f @ $%.2f (pair <= $%.2f age %.0fs mode %s) | %s",
+            light, size, price, plan.pair_cap, age, mode, market.slug or market.id[:16],
         )
         return filled
+
+    async def _emergency_exit(
+        self,
+        market: Any,
+        books: Dict[str, Any],
+        heavy: str,
+        light: str,
+        shares: float,
+        avg: float,
+        light_token: str,
+        tick: Any,
+    ) -> bool:
+        """Cancel open limits, then sell heavy or FOK the complement — whichever is better."""
+        plan = plan_emergency_best(
+            heavy, shares, avg, books.get(heavy) or {}, books.get(light) or {}, self.adaptive,
+        )
+        if plan is None:
+            self.logger.info(
+                "Emergency timeout but no executable exit on %s",
+                market.slug or market.id[:16],
+            )
+            return False
+        # Always pull resting hedge limits before liquidating the unhedged leg.
+        await self._drop_hedge(market.id, "emergency", confirm=True, books=books)
+        holding = self.holding(market.id)
+        if not self._is_unhedged(holding):
+            self.logger.info(
+                "Emergency aborted: hedge filled during cancel on %s",
+                market.slug or market.id[:16],
+            )
+            return True
+        # Recompute size after cancel race.
+        shares = holding.shares(heavy) - holding.shares(light)
+        avg = holding.avg(heavy)
+        plan = plan_emergency_best(
+            heavy, shares, avg, books.get(heavy) or {}, books.get(light) or {}, self.adaptive,
+        )
+        if plan is None:
+            self._stopped.add(market.id)
+            return False
+
+        self._stopped.add(market.id)  # no re-entry after emergency exit
+        self._adaptive_rest_price.pop(market.id, None)
+        tokens = {"YES": market.yes_token_id, "NO": market.no_token_id}
+        if plan.action == "sell":
+            bid = top_of_book(books.get(heavy) or {})[0]
+            limit = stop_limit(bid, tick) if bid > 0 else max(float(tick), float(plan.price))
+            sell = Plan("SELL", heavy, limit, min(shares, plan.shares), "emergency", plan.edge)
+            self.logger.info(
+                "Emergency sell %s %.2f @ $%.2f | %s",
+                heavy, sell.shares, sell.price, market.slug or market.id[:16],
+            )
+            return await self._sell(market, sell, tokens[heavy], None, books.get(heavy) or {})
+
+        ask = float(plan.price)
+        self.logger.info(
+            "Emergency hedge %s %.2f @ $%.2f | %s",
+            light, plan.shares, ask, market.slug or market.id[:16],
+        )
+        return await self._take_hedge(market, light, light_token, ask, plan.shares, books)
 
     def _fresh_book(
         self, side: str, token: str, books: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], Optional[float]]:
-        """Prefer the market WS book when present; fall back to the scan REST book."""
+        """Prefer a fresher WS book; otherwise the REST book from this scan."""
+        rest = books.get(side) or {}
+        rest_ts = self._book_recv.get(str(token))
         feed = self.book_feed
         if feed is not None:
             snap, ts = feed.book(token)
-            if snap is not None:
-                return snap, ts
-        book = books.get(side) or {}
-        # REST snapshot age is unknown; treat as stale for raise/take gates.
-        return book, None
+            if snap is not None and ts is not None:
+                if rest_ts is None or float(ts) + 1e-9 >= float(rest_ts):
+                    return snap, ts
+        return rest, rest_ts
 
     async def _take_hedge(
         self, market: Any, side: str, token: str, ask: float, shares: float, books: Dict[str, Any]

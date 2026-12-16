@@ -77,15 +77,21 @@ class TestLoadedProfiles(unittest.TestCase):
             self.assertEqual(gabagool.min_profit_margin, 0.03, name)
             self.assertEqual(gabagool.max_concurrent_arbitrages, 3, name)
             self.assertEqual(gabagool.market_timeframes, ["5m", "15m", "1h"], name)
-            self.assertIn(gabagool.hedge_mode, ("legacy", "adaptive_only"), name)
+            self.assertIn(
+                gabagool.hedge_mode,
+                ("legacy", "adaptive_only", "duration_adaptive", "duration_adaptive_no_stop"),
+                name,
+            )
             self.assertIsInstance(gabagool.adaptive_hedge, dict, name)
             self.assertIsInstance(gabagool.shadow, dict, name)
         default = Config.load(str(root / "config/default.yaml")).gabagool
         production = Config.load(str(root / "config/production.yaml")).gabagool
-        self.assertEqual(default.hedge_mode, "adaptive_only")
+        self.assertEqual(default.hedge_mode, "duration_adaptive")
         self.assertTrue(default.shadow.get("enabled"))
-        self.assertEqual(production.hedge_mode, "legacy")
+        self.assertEqual(production.hedge_mode, "duration_adaptive")
         self.assertTrue(production.shadow.get("enabled"))
+        self.assertEqual(production.adaptive_hedge.get("max_pair"), 1.05)
+        self.assertEqual(production.adaptive_hedge.get("max_quote_age_ms"), 500)
 
 
 class TestBuysNear(unittest.TestCase):

@@ -85,14 +85,17 @@ gabagool:
   redeem_lost: true                 # clear lost positions of resolved windows (same relayer keys)
   record_books: true
 
-  # Live hedge path. Keep legacy until adaptive_only is explicitly approved for prod.
-  hedge_mode: adaptive_only         # adaptive_only | legacy
+  # Live: duration-adaptive ladder + emergency best-exit (see production.yaml).
+  hedge_mode: duration_adaptive     # duration_adaptive | legacy | adaptive_only
   adaptive_hedge:
     initial_pair: 0.95
     max_pair: 1.05
     max_quote_age_ms: 500
     block_add_while_unhedged: true
-  # Research default on; production.yaml keeps this off until approved.
+    no_reentry_after_exit: true
+    emergency_timeout_5m: 60
+    emergency_timeout_15m: 120
+    emergency_timeout_1h: 180
   shadow:
     enabled: true
     strategies:
