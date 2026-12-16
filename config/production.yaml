@@ -97,7 +97,10 @@ gabagool:
   redeem_lost: true
   record_books: true
 
-  hedge_mode: adaptive_only
+  # Rolled back 2026-12-16: adaptive_only lost ~$24 overnight with no stop;
+  # shadows never diverged (identical PnL). Keep legacy live until shadows
+  # prove divergence and adaptive is validated offline.
+  hedge_mode: legacy
   adaptive_hedge:
     initial_pair: 0.95
     max_pair: 1.05
